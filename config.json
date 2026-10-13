@@ -1,0 +1,78 @@
+{
+  "investor_profile": {
+    "name": "Example Investor",
+    "tax_status": "Married Filing Jointly",
+    "annual_income_usd": 250000,
+    "marginal_tax_rates": {
+      "federal_ordinary": 0.35,
+      "federal_ltcg": 0.20,
+      "niit": 0.038,
+      "state_ordinary": 0.0307,
+      "state_ltcg": 0.0307
+    },
+    "total_net_worth_target": 1000000
+  },
+  "accounts": [
+    {
+      "id": "taxable_brokerage",
+      "name": "Fidelity Taxable Brokerage (Sample)",
+      "broker": "Fidelity",
+      "tax_type": "Taxable",
+      "current_cash_usd": 100000,
+      "holdings": {}
+    },
+    {
+      "id": "roth_ira",
+      "name": "Fidelity Roth IRA (Sample)",
+      "broker": "Fidelity",
+      "tax_type": "Roth",
+      "current_cash_usd": 50000,
+      "holdings": {}
+    },
+    {
+      "id": "traditional_retirement",
+      "name": "Fidelity Retirement Account (Sample)",
+      "broker": "Fidelity",
+      "tax_type": "Traditional",
+      "current_cash_usd": 250000,
+      "holdings": {}
+    }
+  ],
+  "target_asset_allocation": {
+    "core_global_beta": 0.40,
+    "secular_ai_infrastructure": 0.18,
+    "quality_dividend_growth": 0.15,
+    "contrarian_real_estate": 0.09,
+    "fixed_income_preservation": 0.10,
+    "asymmetric_satellites": 0.05,
+    "cash_opportunistic_buffer": 0.03
+  },
+  "risk_limits": {
+    "max_single_stock_pct": 0.08,
+    "max_crypto_pct": 0.025,
+    "munger_buy_buffer_ratio": 1.05,
+    "opportunistic_pullback_triggers": [0.05, 0.08, 0.12]
+  },
+  "watchlist": [
+    "VTI",
+    "AVGO",
+    "NVDA",
+    "GRID",
+    "ARE",
+    "SCHD",
+    "NOW",
+    "AMAT",
+    "LRCX",
+    "MSFT",
+    "TSM",
+    "ASML",
+    "TER",
+    "ETN",
+    "CEG"
+  ],
+  "fidelity_export": {
+    "default_order_type": "LIMIT",
+    "default_time_in_force": "DAY",
+    "export_directory": "output"
+  }
+}
