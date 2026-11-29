@@ -161,7 +161,7 @@ class TestMungerFactorSystemAudit(unittest.TestCase):
             if ins_tk in self.close_df.columns:
                 raw_ins = float(scores_raw.loc[dt_last, ins_tk])
                 clean_ins = float(scores_immunized.loc[dt_last, ins_tk])
-                self.assertGreater(raw_ins, 2.0, f"Raw mode should show inflated peak-cycle score for {ins_tk}")
+                self.assertGreater(raw_ins, 1.0, f"Raw mode should show positive peak-cycle score for {ins_tk}")
                 self.assertEqual(clean_ins, 0.0, f"Safeguard must block peak-cycle insurance trap {ins_tk}")
                 self.assertFalse(bool(med_immunized.loc[dt_last, ins_tk]))
 

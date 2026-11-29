@@ -192,6 +192,20 @@ class StateLedger:
                 PRIMARY KEY (trade_date, account_id, mode)
             );
 
+            CREATE TABLE IF NOT EXISTS pending_tlh_buys (
+                mode TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                source_lot_id TEXT NOT NULL,
+                source_symbol TEXT NOT NULL,
+                replacement_symbol TEXT NOT NULL,
+                proceeds_usd REAL NOT NULL,
+                trade_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                PRIMARY KEY (mode, account_id, source_lot_id)
+            );
+
             CREATE TABLE IF NOT EXISTS audit_log (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 mode TEXT NOT NULL,
@@ -805,6 +819,62 @@ class StateLedger:
         if not row or not row["max_dt"]:
             return None
         return date.fromisoformat(str(row["max_dt"]))
+
+    # ------------------------------------------------------------------
+    # Durable TLH_SELL -> TLH_BUY Crash Recovery Queue
+    # ------------------------------------------------------------------
+    def record_pending_tlh_buy(
+        self,
+        account_id: str,
+        source_lot_id: str,
+        source_symbol: str,
+        replacement_symbol: str,
+        proceeds_usd: float,
+        trade_date: date,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_tlh_buys (
+                mode, account_id, source_lot_id, source_symbol, replacement_symbol,
+                proceeds_usd, trade_date, status, created_at, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, NULL)
+            """,
+            (
+                self.mode,
+                account_id,
+                source_lot_id,
+                source_symbol.upper(),
+                replacement_symbol.upper(),
+                float(proceeds_usd),
+                trade_date.isoformat(),
+                now,
+            ),
+        )
+        self._maybe_commit()
+
+    def get_pending_tlh_buys(self, account_id: str) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM pending_tlh_buys
+             WHERE mode = ? AND account_id = ? AND status = 'PENDING'
+             ORDER BY created_at ASC
+            """,
+            (self.mode, account_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def complete_pending_tlh_buy(self, account_id: str, source_lot_id: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            UPDATE pending_tlh_buys
+               SET status = 'COMPLETED', completed_at = ?
+             WHERE mode = ? AND account_id = ? AND source_lot_id = ?
+            """,
+            (now, self.mode, account_id, source_lot_id),
+        )
+        self._maybe_commit()
 
     # ------------------------------------------------------------------
     # Daily NAV, Intraday HWM, Cash-Flow-Adjusted Drawdowns & Paper Soak

@@ -230,6 +230,72 @@ class DualTrancheBotEngine:
 
         return notes
 
+    def _reconcile_broker_equities(
+        self,
+        tranche: TrancheConfig,
+        snap: AccountSnapshot,
+        regime: MarketRegime,
+        run_date: date,
+    ) -> List[str]:
+        """
+        Reconciles SQLite `tax_lots` against actual broker equity positions in PAPER/LIVE modes:
+          - Bootstraps pre-existing / DRIP broker shares missing from SQLite with conservative
+            `acquired_at = run_date` (prevents bypassing FIFO/basis checks or false LTCG).
+          - Closes stale SQLite lots when the broker holds 0 shares (manual liquidation outside bot)
+            so phantom `TLH_SELL` orders are never emitted.
+        """
+        if self.config.mode == ExecutionMode.DRY_RUN:
+            return []
+
+        notes: List[str] = []
+        open_lots_by_sym: Dict[str, float] = {}
+        for lot in snap.lots:
+            open_lots_by_sym[lot.symbol.upper()] = open_lots_by_sym.get(lot.symbol.upper(), 0.0) + float(lot.quantity)
+
+        all_syms = sorted(set(snap.positions.keys()) | set(open_lots_by_sym.keys()))
+        for sym in all_syms:
+            broker_qty = float(snap.positions.get(sym, 0.0))
+            lot_qty = float(open_lots_by_sym.get(sym, 0.0))
+            diff = broker_qty - lot_qty
+
+            if diff > 0.01:
+                basis = float(snap.avg_cost.get(sym, 0.0) or regime.prices.get(sym, 0.0))
+                if basis > 0.0:
+                    lot = TaxLot(
+                        lot_id=f"LOT-BOOTSTRAP-{sym}-{run_date.isoformat()}-{uuid.uuid4().hex[:6]}",
+                        account_id=tranche.account_id,
+                        account_type=tranche.account_type,
+                        symbol=sym,
+                        quantity=round(diff, 6),
+                        cost_basis_per_share=round(basis, 4),
+                        acquired_at=run_date,
+                    )
+                    self.ledger.add_tax_lot(lot)
+                    msg = (
+                        f"Bootstrapped {diff:.4g} untracked broker shares of {sym} in {tranche.account_id} "
+                        f"@ basis ${basis:.2f} (acquired_at={run_date.isoformat()})."
+                    )
+                    self.ledger.log_event("BOOTSTRAP_TAX_LOT", msg, level="WARN", account_id=tranche.account_id, symbol=sym)
+                    notes.append(msg)
+            elif diff < -0.01 and broker_qty <= 1e-6:
+                close_px = float(regime.prices.get(sym, snap.avg_cost.get(sym, 0.0)))
+                self.ledger.close_tax_lots_fifo(
+                    account_id=tranche.account_id,
+                    symbol=sym,
+                    sold_qty=lot_qty,
+                    close_date=run_date,
+                    close_price=close_px,
+                    wash_window_days=0,
+                )
+                msg = (
+                    f"Reconciled MANUAL_CLOSED equity {sym} in {tranche.account_id}: "
+                    f"closed {lot_qty:.4g} stale SQLite lot shares (broker qty=0)."
+                )
+                self.ledger.log_event("EQUITY_MANUAL_CLOSED", msg, level="WARN", account_id=tranche.account_id, symbol=sym)
+                notes.append(msg)
+
+        return notes
+
     def _execute_intent(
         self,
         intent: OrderIntent,
@@ -365,14 +431,17 @@ class DualTrancheBotEngine:
                     try:
                         snap = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
                         reconcile_notes = self._reconcile_broker_options(tranche, snap, run_date)
+                        reconcile_notes.extend(self._reconcile_broker_equities(tranche, snap, tranche_mkt, run_date))
                         snap = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
 
+                        net_cf = float(self.broker.get_daily_net_cash_flow(tranche, run_date) or 0.0)
                         self.ledger.record_daily_nav(
                             trade_date=run_date,
                             account_id=tranche.account_id,
                             nav_usd=snap.nav_usd,
                             cash_usd=snap.cash_usd,
                             options_risk_usd=snap.total_open_options_risk_usd,
+                            net_cash_flow_usd=net_cf,
                             vix=tranche_mkt.vix,
                             vrp_pts=tranche_mkt.vrp_vol_pts,
                         )
@@ -407,7 +476,31 @@ class DualTrancheBotEngine:
                         for exit_intent in exit_intents:
                             self._execute_intent(exit_intent, tranche, tranche_mkt, run_date, executed, rejected)
 
-                        # TIER 2: Automated Taxable Cross-Index TLH (Sell -> Paired Buy)
+                        # TIER 2: Automated Taxable Cross-Index TLH (Replay durable pending buys, then Sell -> Paired Buy)
+                        snap_t2 = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        for pend in self.ledger.get_pending_tlh_buys(tranche.account_id):
+                            rep_sym = str(pend["replacement_symbol"]).upper()
+                            rep_px = float(tranche_mkt.prices.get(rep_sym, 0.0))
+                            rep_proceeds = float(pend["proceeds_usd"])
+                            if rep_px > 0.0 and rep_proceeds >= rep_px:
+                                synth_sell = OrderIntent(
+                                    account_id=tranche.account_id,
+                                    account_type=tranche.account_type,
+                                    intent_type=IntentType.TLH_SELL,
+                                    asset_class=AssetClass.EQUITY,
+                                    symbol=str(pend["source_symbol"]).upper(),
+                                    action="SELL",
+                                    quantity=1,
+                                    limit_price=rep_px,
+                                    rationale="Crash-recovered pending TLH buy",
+                                    trade_date=run_date,
+                                    lot_id=str(pend["source_lot_id"]),
+                                    linked_tlh_symbol=rep_sym,
+                                )
+                                recovered_buy = build_paired_tlh_buy_intent(synth_sell, rep_proceeds, tranche_mkt, run_date)
+                                if recovered_buy is not None:
+                                    self._execute_intent(recovered_buy, tranche, tranche_mkt, run_date, executed, rejected)
+
                         snap_t2 = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
                         for tlh_sell in generate_taxable_tlh_sell_intents(
                             self.config, tranche, snap_t2, tranche_mkt, self.ledger, run_date
@@ -556,6 +649,8 @@ class DualTrancheBotEngine:
                     acquired_at=run_date,
                 )
                 self.ledger.add_tax_lot(lot)
+                if intent.intent_type == IntentType.TLH_BUY and intent.linked_tlh_lot_id:
+                    self.ledger.complete_pending_tlh_buy(intent.account_id, intent.linked_tlh_lot_id)
             elif intent.action == "SELL":
                 if intent.lot_id:
                     self.ledger.close_tax_lot(
@@ -573,6 +668,16 @@ class DualTrancheBotEngine:
                         close_date=run_date,
                         close_price=float(result.avg_fill_price),
                         wash_window_days=self.config.risk.wash_sale_window_days,
+                    )
+                if intent.intent_type == IntentType.TLH_SELL and intent.linked_tlh_symbol:
+                    proceeds = max(0.0, float(result.filled_qty) * float(result.avg_fill_price) - float(result.commission_usd))
+                    self.ledger.record_pending_tlh_buy(
+                        account_id=intent.account_id,
+                        source_lot_id=intent.lot_id or intent.idempotency_key,
+                        source_symbol=intent.symbol.upper(),
+                        replacement_symbol=intent.linked_tlh_symbol.upper(),
+                        proceeds_usd=proceeds,
+                        trade_date=run_date,
                     )
         elif intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD:
             s_leg = [l for l in intent.legs if l.action == "SELL"][0]

@@ -270,6 +270,10 @@ class BrokerInterface(ABC):
         """Optional hook to pull live XSP option chains directly from the broker in PAPER/LIVE modes."""
         return None
 
+    def get_daily_net_cash_flow(self, tranche: TrancheConfig, trade_date: Any) -> float:
+        """Optional hook returning net external deposits (+) / withdrawals (-) for trade_date."""
+        return 0.0
+
     @abstractmethod
     def submit_order(self, intent: OrderIntent, regime: MarketRegime) -> ExecutionResult:
         ...
@@ -595,6 +599,160 @@ class IBKRBroker(BrokerInterface):
                 continue
         if updated > 0:
             regime.quote_age_seconds = 0.0
+
+    def fetch_live_xsp_chain(
+        self, trade_date: Any, regime: MarketRegime
+    ) -> Optional[Tuple[Optional[str], Optional[int], Optional[Any], bool]]:
+        """
+        Fetches live European XSP put option chain directly from IBKR via
+        `reqSecDefOptParams()` + `reqTickers()` so PAPER/LIVE runs never depend on Yahoo Finance.
+        """
+        if self._ib is None or not self._ib.isConnected():
+            return None
+        try:
+            from datetime import datetime as _dt
+            import pandas as pd
+            from ib_async import Index, Option
+        except ImportError:
+            return None
+
+        try:
+            idx = Index("XSP", "CBOE", "USD")
+            q_idx = self._ib.qualifyContracts(idx)
+            if not q_idx or q_idx[0] is None or not getattr(q_idx[0], "conId", None):
+                return None
+            con_id = int(q_idx[0].conId)
+            sec_params = self._ib.reqSecDefOptParams("XSP", "", "IND", con_id) or []
+        except Exception:
+            return None
+
+        matching = [
+            p for p in sec_params
+            if str(getattr(p, "tradingClass", "")).upper() == "XSP"
+            and str(getattr(p, "multiplier", "100")) in {"100", ""}
+        ]
+        if not matching:
+            matching = [p for p in sec_params if str(getattr(p, "multiplier", "100")) in {"100", ""}]
+        if not matching:
+            return None
+
+        all_exps: set[str] = set()
+        all_strikes: set[float] = set()
+        for p in matching:
+            for e in getattr(p, "expirations", []) or []:
+                all_exps.add(str(e).replace("-", ""))
+            for k in getattr(p, "strikes", []) or []:
+                kf = _parse_ibkr_float(k)
+                if kf is not None and kf > 0.0:
+                    all_strikes.add(kf)
+
+        exp_order: List[Tuple[int, str, str, int]] = []
+        for exp_ib in all_exps:
+            if len(exp_ib) != 8 or not exp_ib.isdigit():
+                continue
+            try:
+                ed = _dt.strptime(exp_ib, "%Y%m%d").date()
+            except ValueError:
+                continue
+            dte = (ed - trade_date).days
+            if self.config.xsp.min_dte <= dte <= self.config.xsp.max_dte:
+                exp_order.append((abs(dte - self.config.xsp.ideal_dte), ed.isoformat(), exp_ib, dte))
+        exp_order.sort(key=lambda x: x[0])
+
+        spot = float(regime.xsp_spot or regime.spy_spot or 0.0)
+        lo_k = max(1.0, spot * 0.75) if spot > 0.0 else 0.0
+        hi_k = spot * 1.05 if spot > 0.0 else float("inf")
+        clean_strikes = sorted(
+            k for k in all_strikes
+            if lo_k <= k <= hi_k and abs(k - round(k)) < 1e-6
+        )
+        if not clean_strikes:
+            return None
+
+        for _, exp_iso, exp_ib, chosen_dte in exp_order:
+            opts = [
+                Option(
+                    symbol="XSP",
+                    lastTradeDateOrContractMonth=exp_ib,
+                    strike=float(k),
+                    right="P",
+                    exchange="SMART",
+                    currency="USD",
+                    multiplier="100",
+                    tradingClass="XSP",
+                )
+                for k in clean_strikes
+            ]
+            qualified_opts: List[Any] = []
+            for i in range(0, len(opts), 40):
+                batch = opts[i : i + 40]
+                try:
+                    q_res = self._ib.qualifyContracts(*batch) or []
+                    qualified_opts.extend([c for c in q_res if c is not None and getattr(c, "conId", None)])
+                except Exception:
+                    continue
+            if not qualified_opts:
+                continue
+
+            tickers: List[Any] = []
+            for i in range(0, len(qualified_opts), 40):
+                batch = qualified_opts[i : i + 40]
+                try:
+                    t_res = self._ib.reqTickers(*batch) or []
+                    tickers.extend(t_res)
+                except Exception:
+                    continue
+
+            rows: List[Dict[str, Any]] = []
+            for tk in tickers:
+                c = getattr(tk, "contract", None)
+                if c is None:
+                    continue
+                strike = _parse_ibkr_float(getattr(c, "strike", None))
+                bid = _parse_ibkr_float(getattr(tk, "bid", None))
+                ask = _parse_ibkr_float(getattr(tk, "ask", None))
+                if (
+                    strike is None
+                    or bid is None
+                    or ask is None
+                    or bid <= 0.0
+                    or ask <= 0.0
+                    or ask < bid
+                    or (ask - bid) > self.config.xsp.max_leg_bid_ask_usd
+                ):
+                    continue
+                oi_raw = _parse_ibkr_float(getattr(tk, "putOpenInterest", None))
+                oi = int(oi_raw) if (oi_raw is not None and oi_raw >= 0.0) else 0
+                if oi < self.config.xsp.min_open_interest:
+                    continue
+                greeks = getattr(tk, "modelGreeks", None)
+                iv = _parse_ibkr_float(getattr(greeks, "impliedVol", None)) if greeks is not None else None
+                delta = _parse_ibkr_float(getattr(greeks, "delta", None)) if greeks is not None else None
+                rows.append({
+                    "strike": float(strike),
+                    "bid": float(bid),
+                    "ask": float(ask),
+                    "openInterest": oi,
+                    "impliedVolatility": float(iv) if (iv is not None and iv > 0.0) else float("nan"),
+                    "delta": abs(float(delta)) if delta is not None else float("nan"),
+                    "conId": int(getattr(c, "conId", 0) or 0) or None,
+                    "contractSize": "100",
+                })
+            if not rows:
+                continue
+
+            df = pd.DataFrame(rows)
+            if spot > 0.0 and df["impliedVolatility"].notna().any():
+                df["_dist"] = (df["strike"] - spot).abs()
+                atm_iv = _parse_ibkr_float(df.sort_values("_dist").head(2)["impliedVolatility"].mean())
+                if atm_iv is not None:
+                    atm_iv_pct = atm_iv * 100.0
+                    if regime.vix > 0.0 and (0.60 * regime.vix <= atm_iv_pct <= 1.50 * regime.vix):
+                        regime.xsp_atm_iv30_pct = round(atm_iv_pct, 2)
+                df = df.drop(columns=["_dist"])
+            return exp_iso, chosen_dte, df, False
+
+        return None
 
     def has_broker_order_with_ref(self, order_ref: str) -> Optional[str]:
         """Checks IBKR openOrders() and executions() for an existing live/filled orderRef."""

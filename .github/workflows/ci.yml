@@ -1,0 +1,42 @@
+name: CI — Safety, Broker & Factor Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Verify CLI entrypoints
+        run: |
+          uv run alpaca-bot --help
+          uv run ibkr-bot --help
+          uv run fidelity-control --help
+          uv run munger-scan --help
+
+      - name: Run broker, risk firewall, security & control-center test suite
+        run: |
+          uv run pytest \
+            tests/test_alpaca_broker.py \
+            tests/test_ibkr_broker_and_safety.py \
+            tests/test_security_and_fidelity_safety.py \
+            tests/test_ibkr_bot.py \
+            tests/test_control_center.py \
+            -q

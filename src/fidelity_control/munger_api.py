@@ -830,8 +830,10 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     Computes rebalancing order tickets, share quantities, MOC trade strings,
     80/20 Options Call Overlay tickets, and direct Fidelity links.
+    Enforces per-account cash segregation whenever multi-account cash buckets or
+    multi-account sells are provided (never pools Roth/Traditional/Taxable cash!).
     """
-    selected_buys = params.get("selected_buys", [])
+    selected_buys = params.get("selected_buys") or params.get("buys") or []
     available_cash = float(params.get("available_cash", 100000.0))
     total_portfolio_value = float(params.get("total_portfolio_value", 500000.0))
     max_alloc_pct = float(params.get("max_alloc_pct", 15.0)) / 100.0
@@ -854,13 +856,28 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
 
     target_pos_size = total_portfolio_value * max_alloc_pct
     cash_reserve = total_portfolio_value * cash_buffer_pct
-    deployable_cash = max(0.0, available_cash - cash_reserve)
+
+    # Build explicit per-account cash buckets when provided (prevents cross-account cash pooling!)
+    raw_acct_cash = params.get("account_cash")
+    segregated_buckets: Dict[str, float] = {}
+    if isinstance(raw_acct_cash, dict) and raw_acct_cash:
+        for k, v in raw_acct_cash.items():
+            acct_name = str(k).strip()
+            if acct_name:
+                segregated_buckets[acct_name] = max(0.0, float(v or 0.0))
+    elif isinstance(params.get("accounts"), list) and params["accounts"]:
+        for acc in params["accounts"]:
+            if isinstance(acc, dict):
+                acct_name = str(acc.get("name") or acc.get("id") or "").strip()
+                if acct_name:
+                    segregated_buckets[acct_name] = max(0.0, float(acc.get("current_cash_usd", acc.get("cash", 0.0)) or 0.0))
 
     orders = []
     total_buy_val = 0.0
     total_sell_val = 0.0
+    sell_proceeds_by_acct: Dict[str, float] = {}
 
-    # 1. Generate SELL Orders (consistent integer share count between proceeds and ticket!)
+    # 1. Generate SELL Orders (credit proceeds strictly to the originating account!)
     lots_to_sell = params.get("lots_to_sell", [])
     for lot in lots_to_sell:
         sym = str(lot.get("symbol", "")).upper().strip()
@@ -873,11 +890,13 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
             continue
         est_val = round(sell_shares * spot, 2)
         total_sell_val += est_val
+        acct_name = str(lot.get("account", "Default")).strip() or "Default"
+        sell_proceeds_by_acct[acct_name] = sell_proceeds_by_acct.get(acct_name, 0.0) + est_val
 
         order_str = f"SELL {sym} {sell_shares} SHARES MOC DAY"
         orders.append({
             "symbol": sym,
-            "account": str(lot.get("account", "Default")),
+            "account": acct_name,
             "action": "SELL",
             "order_type": "MOC",
             "shares": sell_shares,
@@ -888,101 +907,135 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
             "fidelity_deeplink": generate_fidelity_deeplink(sym, "SELL"),
         })
 
-    effective_cash_for_buys = deployable_cash + total_sell_val
+    # Determine segregated deployable cash per account
+    if segregated_buckets:
+        for acct_name, proceeds in sell_proceeds_by_acct.items():
+            segregated_buckets[acct_name] = segregated_buckets.get(acct_name, 0.0) + proceeds
+        total_bucket_cash = sum(segregated_buckets.values())
+        deployable_by_acct = {
+            acct_name: max(
+                0.0,
+                cash_val - (cash_reserve * (cash_val / total_bucket_cash) if total_bucket_cash > 0 else 0.0),
+            )
+            for acct_name, cash_val in segregated_buckets.items()
+        }
+    elif len(sell_proceeds_by_acct) > 1:
+        # Multi-account sells with no explicit starting cash map -> NEVER pool proceeds across accounts!
+        deployable_by_acct = {
+            acct_name: max(0.0, proceeds * (1.0 - cash_buffer_pct))
+            for acct_name, proceeds in sell_proceeds_by_acct.items()
+        }
+    else:
+        single_acct = next(iter(sell_proceeds_by_acct.keys()), "Default")
+        deployable_by_acct = {
+            single_acct: max(0.0, available_cash - cash_reserve) + total_sell_val
+        }
 
-    # 2. Generate BUY Orders
-    if filtered_buys and effective_cash_for_buys > 0.0:
-        dollars_per_buy = min(target_pos_size, effective_cash_for_buys / len(filtered_buys))
-
-        for sym in filtered_buys:
-            spot = float(close_df.loc[dt_last, sym]) if sym in close_df else 100.0
-            if spot <= 0.0:
+    # 2. Generate BUY Orders (sized strictly within each account's segregated cash!)
+    if filtered_buys:
+        for acct_name, acct_cash in deployable_by_acct.items():
+            if acct_cash <= 0.0:
                 continue
+            dollars_per_buy = min(target_pos_size, acct_cash / len(filtered_buys))
+            remaining_acct_cash = acct_cash
 
-            if overlay_8020:
-                equity_dollars = dollars_per_buy * 0.80
-                options_dollars = dollars_per_buy * 0.20
+            for sym in filtered_buys:
+                spot = float(close_df.loc[dt_last, sym]) if sym in close_df else 100.0
+                if spot <= 0.0 or remaining_acct_cash < spot:
+                    continue
+                budget = min(dollars_per_buy, remaining_acct_cash)
 
-                shares = int(math.floor(equity_dollars / spot))
-                if shares > 0:
-                    eq_val = round(shares * spot, 2)
-                    total_buy_val += eq_val
-                    eq_order_str = f"BUY {sym} {shares} SHARES MOC DAY"
+                if overlay_8020:
+                    equity_dollars = budget * 0.80
+                    options_dollars = budget * 0.20
+
+                    shares = int(math.floor(equity_dollars / spot))
+                    if shares > 0:
+                        eq_val = round(shares * spot, 2)
+                        total_buy_val += eq_val
+                        remaining_acct_cash = max(0.0, remaining_acct_cash - eq_val)
+                        eq_order_str = f"BUY {sym} {shares} SHARES MOC DAY"
+                        orders.append({
+                            "symbol": sym,
+                            "account": acct_name,
+                            "action": "BUY",
+                            "order_type": "MOC",
+                            "shares": shares,
+                            "limit_price": round(spot, 2),
+                            "est_value": eq_val,
+                            "rationale": f"80% Core Physical Equity [{acct_name}] (Munger compounder, {max_alloc_pct*80:.1f}% cap).",
+                            "fidelity_order_string": eq_order_str,
+                            "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
+                        })
+
+                    # Options Spread: valid OCC strikes, per-ticker VRP IV & live r, NEVER force 1 contract with $0 budget!
+                    k95 = _round_occ_strike(spot * 0.95)
+                    k110 = _round_occ_strike(spot * 1.10)
+                    if k110 <= k95:
+                        k110 = round(k95 + 1.0, 2)
+                    spread_width = k110 - k95
+                    iv_info = compute_ivr_from_prices(close_df[sym]) if sym in close_df else {}
+                    base_iv = max(0.14, float(iv_info.get("iv_proxy_pct") or 28.0) / 100.0)
+                    c95 = bsm_call(spot, k95, 1.0, live_r, implied_vol_with_skew(0.65, 1.0, base_iv))["price"]
+                    c110 = bsm_call(spot, k110, 1.0, live_r, implied_vol_with_skew(0.40, 1.0, base_iv))["price"]
+                    debit_sh = round(max(0.05, min(spread_width - 0.05, c95 - c110)), 2)
+                    contract_cost = debit_sh * 100.0
+                    contracts = int(math.floor(min(options_dollars, remaining_acct_cash) / contract_cost)) if contract_cost > 0 else 0
+                    if contracts >= 1:
+                        spread_val = round(contracts * contract_cost, 2)
+                        total_buy_val += spread_val
+                        remaining_acct_cash = max(0.0, remaining_acct_cash - spread_val)
+                        max_profit_sh = max(0.0, spread_width - debit_sh)
+                        max_roc_pct = round((max_profit_sh / debit_sh) * 100.0, 1) if debit_sh > 0 else 0.0
+                        spread_ticket = (
+                            f"BUY VERTICAL CALL SPREAD {sym} x{contracts}: "
+                            f"BUY {k95:g} CALL / SELL {k110:g} CALL EXP 1Y (NET DEBIT ${debit_sh:.2f})"
+                        )
+                        orders.append({
+                            "symbol": sym,
+                            "account": acct_name,
+                            "action": "BUY (CALL SPREAD)",
+                            "order_type": "NET DEBIT",
+                            "shares": contracts,
+                            "limit_price": debit_sh,
+                            "est_value": spread_val,
+                            "rationale": f"20% Asymmetric Options Overlay [{acct_name}] ({k95:g}C/{k110:g}C Bull Spread: Max Loss ${spread_val:,.0f}, Max ROC +{max_roc_pct:.1f}%).",
+                            "fidelity_order_string": spread_ticket,
+                            "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
+                            "is_options_spread": True,
+                            "k95": k95,
+                            "k110": k110,
+                            "max_roc": max_roc_pct,
+                        })
+                else:
+                    shares = int(math.floor(budget / spot))
+                    if shares <= 0:
+                        continue
+
+                    trade_val = round(shares * spot, 2)
+                    total_buy_val += trade_val
+                    remaining_acct_cash = max(0.0, remaining_acct_cash - trade_val)
+                    order_str = f"BUY {sym} {shares} SHARES MOC DAY"
+
                     orders.append({
                         "symbol": sym,
+                        "account": acct_name,
                         "action": "BUY",
                         "order_type": "MOC",
                         "shares": shares,
                         "limit_price": round(spot, 2),
-                        "est_value": eq_val,
-                        "rationale": f"80% Core Physical Equity (Munger compounder, {max_alloc_pct*80:.1f}% cap).",
-                        "fidelity_order_string": eq_order_str,
+                        "est_value": trade_val,
+                        "rationale": f"Munger Strike Zone entry [{acct_name}] (Target {max_alloc_pct*100:.0f}% cap).",
+                        "fidelity_order_string": order_str,
                         "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
                     })
-
-                # Options Spread: valid OCC strikes, per-ticker VRP IV & live r, NEVER force 1 contract with $0 budget!
-                k95 = _round_occ_strike(spot * 0.95)
-                k110 = _round_occ_strike(spot * 1.10)
-                if k110 <= k95:
-                    k110 = round(k95 + 1.0, 2)
-                spread_width = k110 - k95
-                iv_info = compute_ivr_from_prices(close_df[sym]) if sym in close_df else {}
-                base_iv = max(0.14, float(iv_info.get("iv_proxy_pct") or 28.0) / 100.0)
-                c95 = bsm_call(spot, k95, 1.0, live_r, implied_vol_with_skew(0.65, 1.0, base_iv))["price"]
-                c110 = bsm_call(spot, k110, 1.0, live_r, implied_vol_with_skew(0.40, 1.0, base_iv))["price"]
-                debit_sh = round(max(0.05, min(spread_width - 0.05, c95 - c110)), 2)
-                contract_cost = debit_sh * 100.0
-                contracts = int(math.floor(options_dollars / contract_cost)) if contract_cost > 0 else 0
-                if contracts >= 1:
-                    spread_val = round(contracts * contract_cost, 2)
-                    total_buy_val += spread_val
-                    max_profit_sh = max(0.0, spread_width - debit_sh)
-                    max_roc_pct = round((max_profit_sh / debit_sh) * 100.0, 1) if debit_sh > 0 else 0.0
-                    spread_ticket = (
-                        f"BUY VERTICAL CALL SPREAD {sym} x{contracts}: "
-                        f"BUY {k95:g} CALL / SELL {k110:g} CALL EXP 1Y (NET DEBIT ${debit_sh:.2f})"
-                    )
-                    orders.append({
-                        "symbol": sym,
-                        "action": "BUY (CALL SPREAD)",
-                        "order_type": "NET DEBIT",
-                        "shares": contracts,
-                        "limit_price": debit_sh,
-                        "est_value": spread_val,
-                        "rationale": f"20% Asymmetric Options Overlay ({k95:g}C/{k110:g}C Bull Spread: Max Loss ${spread_val:,.0f}, Max ROC +{max_roc_pct:.1f}%).",
-                        "fidelity_order_string": spread_ticket,
-                        "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
-                        "is_options_spread": True,
-                        "k95": k95,
-                        "k110": k110,
-                        "max_roc": max_roc_pct,
-                    })
-            else:
-                shares = int(math.floor(dollars_per_buy / spot))
-                if shares <= 0:
-                    continue
-
-                trade_val = round(shares * spot, 2)
-                total_buy_val += trade_val
-                order_str = f"BUY {sym} {shares} SHARES MOC DAY"
-
-                orders.append({
-                    "symbol": sym,
-                    "action": "BUY",
-                    "order_type": "MOC",
-                    "shares": shares,
-                    "limit_price": round(spot, 2),
-                    "est_value": trade_val,
-                    "rationale": f"Munger Strike Zone entry (Target {max_alloc_pct*100:.0f}% cap).",
-                    "fidelity_order_string": order_str,
-                    "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
-                })
 
     csv_buf = io.StringIO()
     writer = csv.writer(csv_buf)
-    writer.writerow(["Action", "Symbol", "Quantity", "Order_Type", "Time_In_Force", "Limit_Price", "Estimated_Value", "Rationale"])
+    writer.writerow(["Account", "Action", "Symbol", "Quantity", "Order_Type", "Time_In_Force", "Limit_Price", "Estimated_Value", "Rationale"])
     for o in orders:
         writer.writerow([
+            _csv_safe(o.get("account", "Default")),
             _csv_safe(o["action"]),
             _csv_safe(o["symbol"]),
             o["shares"],
@@ -1008,6 +1061,7 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
             "net_cash_impact": round(total_sell_val - total_buy_val, 2),
             "target_position_cap": round(target_pos_size, 2),
             "overlay_8020_active": overlay_8020,
+            "segregated_account_cash": {k: round(v, 2) for k, v in deployable_by_acct.items()},
         },
     }
 

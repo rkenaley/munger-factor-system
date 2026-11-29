@@ -255,5 +255,29 @@ def test_web_ui_vendored_chartjs_and_unified_mcp() -> None:
     assert "screen_munger_candidates" in tool_names
     res = handle_call_tool("check_munger_gating", {"ticker": "LLY"})
     assert "not found" in res[0]["text"].lower()  # COI-excluded LLY blocked in unified MCP!
+    assert "17.7x Buffett" not in html
+    assert "-42.5%" not in html
+    assert (root / "docs" / "whitepaper.pdf").stat().st_mtime >= (root / "docs" / "whitepaper.tex").stat().st_mtime
+
+
+def test_fidelity_order_generator_per_account_cash_segregation() -> None:
+    from fidelity_control.munger_api import generate_fidelity_orders_api
+
+    res = generate_fidelity_orders_api({
+        "selected_buys": ["MSFT"],
+        "account_cash": {"Roth IRA": 10_000.0, "Taxable Brokerage": 0.0},
+        "total_portfolio_value": 100_000.0,
+        "cash_buffer_pct": 0.0,
+        "lots_to_sell": [
+            {"symbol": "NVDA", "shares": 10, "live_price": 150.0, "account": "Roth IRA"},
+        ],
+    })
+    buy_orders = [o for o in res["orders"] if o["action"] == "BUY"]
+    assert len(buy_orders) == 1
+    assert buy_orders[0]["account"] == "Roth IRA"
+    # Taxable Brokerage has $0 cash -> MUST receive ZERO buy tickets (no cross-account pooling!)
+    assert all(o["account"] != "Taxable Brokerage" for o in buy_orders)
+    assert res["summary"]["segregated_account_cash"]["Roth IRA"] == pytest.approx(11_500.0)
+    assert res["summary"]["segregated_account_cash"]["Taxable Brokerage"] == pytest.approx(0.0)
 
 

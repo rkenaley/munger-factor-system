@@ -527,3 +527,38 @@ def test_alpaca_end_to_end_dry_run_and_cli_parsing(tmp_path: Path) -> None:
     assert all(ex["commission_usd"] == 0.0 for ex in tr["executed"])
     assert (tmp_path / "reports" / "alpaca_bot_report.json").exists()
     assert (tmp_path / "reports" / "alpaca_bot_report.md").exists()
+
+
+def test_alpaca_daily_net_cash_flow_activities(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("APCA_API_KEY_ID", "PK_PAPER")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "SECRET_PAPER")
+
+    def cf_handler(method: str, url: str, params: Dict[str, Any], body: Any) -> FakeHTTPResponse:
+        if url.endswith("/v2/account"):
+            return FakeHTTPResponse(200, {
+                "account_number": "PA11223344", "status": "ACTIVE", "options_approved_level": 3, "equity": "100000", "cash": "20000"
+            })
+        if "/v2/account/activities" in url:
+            return FakeHTTPResponse(200, [
+                {"activity_type": "CSD", "net_amount": "10000.00"},
+                {"activity_type": "CSW", "net_amount": "2500.00"},
+            ])
+        return FakeHTTPResponse(404, {})
+
+    cfg = build_alpaca_config(mode=ExecutionMode.PAPER, account_id="PA11223344")
+    broker = AlpacaBroker(cfg, session=FakeSession(cf_handler))
+    broker.connect()
+    net_cf = broker.get_daily_net_cash_flow(cfg.tranches[0], date(2026, 6, 1))
+    assert net_cf == pytest.approx(7500.0)
+
+    # Verify ledger preserves recorded net_cash_flow_usd on repeat same-day run with 0.0
+    ledger = StateLedger(tmp_path / "cf.sqlite3", mode="paper")
+    try:
+        ledger.record_daily_nav(date(2026, 6, 1), "PA11223344", 107_500.0, 27_500.0, 0.0, net_cash_flow_usd=net_cf)
+        ledger.record_daily_nav(date(2026, 6, 1), "PA11223344", 107_600.0, 27_500.0, 0.0, net_cash_flow_usd=0.0)
+        row = ledger._conn.execute(
+            "SELECT net_cash_flow_usd FROM daily_nav WHERE account_id = 'PA11223344' AND trade_date = '2026-06-01'"
+        ).fetchone()
+        assert float(row["net_cash_flow_usd"]) == pytest.approx(7500.0)
+    finally:
+        ledger.close()

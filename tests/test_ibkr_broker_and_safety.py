@@ -452,3 +452,104 @@ def test_reconcile_partial_and_single_leg_manual_close_and_process_lock(tmp_path
         with pytest.raises(RuntimeError, match="CONCURRENT RUN BLOCKED"):
             with _exclusive_cycle_lock(lock_file):
                 pass
+
+
+def test_ibkr_fetch_live_xsp_chain_filters_sentinels_and_sets_iv() -> None:
+    cfg = build_default_config(mode=ExecutionMode.PAPER)
+    broker = IBKRBroker(cfg)
+
+    class _ChainFakeIB:
+        def isConnected(self) -> bool:
+            return True
+
+        def qualifyContracts(self, *contracts):
+            out = []
+            for idx, c in enumerate(contracts, start=100):
+                c.conId = idx
+                out.append(c)
+            return out
+
+        def reqSecDefOptParams(self, sym, fut, sec_type, con_id):
+            return [
+                SimpleNamespace(
+                    tradingClass="XSP",
+                    multiplier="100",
+                    expirations={"20270108", "20261130"},
+                    strikes={560.0, 570.0, 600.0},
+                )
+            ]
+
+        def reqTickers(self, *contracts):
+            res = []
+            for c in contracts:
+                k = float(c.strike)
+                if k == 560.0:
+                    # IBKR -1.0 no-bid sentinel -> MUST be filtered out!
+                    res.append(SimpleNamespace(contract=c, bid=-1.0, ask=0.70, putOpenInterest=500, modelGreeks=SimpleNamespace(impliedVol=0.25, delta=-0.12)))
+                elif k == 570.0:
+                    res.append(SimpleNamespace(contract=c, bid=1.60, ask=1.66, putOpenInterest=600, modelGreeks=SimpleNamespace(impliedVol=0.24, delta=-0.20)))
+                else:
+                    res.append(SimpleNamespace(contract=c, bid=10.00, ask=10.06, putOpenInterest=900, modelGreeks=SimpleNamespace(impliedVol=0.23, delta=-0.49)))
+            return res
+
+    broker._ib = _ChainFakeIB()
+    reg = _regime(vix=24.0, vix3m=25.0, rv21=15.0)
+    reg.xsp_atm_iv30_pct = None
+    chain = broker.fetch_live_xsp_chain(date(2026, 11, 25), reg)
+    assert chain is not None
+    exp, dte, df, is_proxy = chain
+    assert exp == "2027-01-08" and dte == 44 and is_proxy is False
+    assert set(df["strike"].tolist()) == {570.0, 600.0}  # 560.0 sentinel rejected!
+    assert reg.xsp_atm_iv30_pct == pytest.approx(23.5, abs=1.0)
+
+
+def test_startup_equity_bootstrap_and_durable_tlh_buy_crash_recovery(tmp_path: Path) -> None:
+    cfg = build_default_config(mode=ExecutionMode.PAPER)
+    cfg.db_path = tmp_path / "eq_rec.sqlite3"
+    cfg.risk.require_fidelity_csv_for_tlh = False
+    reg = _regime()
+
+    with DualTrancheBotEngine(cfg) as eng:
+        # 1. Pre-existing untracked broker shares -> bootstrapped with conservative acquired_at=run_date
+        snap_pre = AccountSnapshot(
+            "DU_TAXABLE_SIM",
+            AccountType.TAXABLE,
+            75_000.0,
+            20_000.0,
+            20_000.0,
+            positions={"ITOT": 50.0},
+            avg_cost={"ITOT": 128.50},
+            lots=[],
+        )
+        notes = eng._reconcile_broker_equities(cfg.tranches[0], snap_pre, reg, date(2026, 11, 25))
+        assert any("Bootstrapped 50 untracked broker shares of ITOT" in n for n in notes)
+        lots = eng.ledger.get_open_tax_lots("DU_TAXABLE_SIM", "ITOT")
+        assert len(lots) == 1 and lots[0].quantity == 50.0 and lots[0].acquired_at == date(2026, 11, 25)
+
+        # 2. Manual liquidation outside bot (broker qty=0) -> closes stale SQLite lot!
+        snap_zero = AccountSnapshot(
+            "DU_TAXABLE_SIM",
+            AccountType.TAXABLE,
+            75_000.0,
+            26_000.0,
+            26_000.0,
+            positions={},
+            lots=lots,
+        )
+        notes2 = eng._reconcile_broker_equities(cfg.tranches[0], snap_zero, reg, date(2026, 11, 26))
+        assert any("MANUAL_CLOSED equity ITOT" in n for n in notes2)
+        assert eng.ledger.get_open_tax_lots("DU_TAXABLE_SIM", "ITOT") == []
+
+        # 3. Durable pending_tlh_buys queue: simulate crash right after TLH_SELL filled!
+        eng.ledger.record_pending_tlh_buy(
+            account_id="DU_TAXABLE_SIM",
+            source_lot_id="LOT-CRASHED-1",
+            source_symbol="ITOT",
+            replacement_symbol="SCHB",
+            proceeds_usd=5000.0,
+            trade_date=date(2026, 11, 25),
+        )
+        pending = eng.ledger.get_pending_tlh_buys("DU_TAXABLE_SIM")
+        assert len(pending) == 1 and pending[0]["replacement_symbol"] == "SCHB"
+        eng.ledger.complete_pending_tlh_buy("DU_TAXABLE_SIM", "LOT-CRASHED-1")
+        assert eng.ledger.get_pending_tlh_buys("DU_TAXABLE_SIM") == []

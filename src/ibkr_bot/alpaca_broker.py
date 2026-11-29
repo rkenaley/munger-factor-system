@@ -345,6 +345,40 @@ class AlpacaBroker(BrokerInterface):
     def disconnect(self) -> None:
         self._connected = False
 
+    def get_daily_net_cash_flow(self, tranche: TrancheConfig, trade_date: date) -> float:
+        """
+        Fetches Alpaca external cash deposits (`CSD`) and withdrawals (`CSW`) for `trade_date`
+        so routine funding/withdrawals never poison daily or 30-day drawdown circuit breakers.
+        """
+        if not self._connected:
+            return 0.0
+        try:
+            activities = self._request(
+                "GET",
+                f"{self._base_url}/v2/account/activities",
+                params={
+                    "activity_types": "CSD,CSW",
+                    "date": trade_date.isoformat(),
+                },
+            )
+        except Exception:
+            return 0.0
+        if not isinstance(activities, list):
+            return 0.0
+        net_cf = 0.0
+        for act in activities:
+            if not isinstance(act, dict):
+                continue
+            atype = str(act.get("activity_type", "")).upper()
+            amt = _safe_float(act.get("net_amount"))
+            if amt is None:
+                continue
+            if atype == "CSD":
+                net_cf += abs(amt)
+            elif atype == "CSW":
+                net_cf -= abs(amt)
+        return round(net_cf, 2)
+
     def _fetch_account_info(self) -> Dict[str, Any]:
         acct = self._request("GET", f"{self._base_url}/v2/account")
         if not isinstance(acct, dict):

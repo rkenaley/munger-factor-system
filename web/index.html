@@ -1080,44 +1080,37 @@
                                 <td style="text-align: center;"><span class="badge badge-strike">3.3x</span></td>
                             </tr>
                             <tr style="background: rgba(16, 185, 129, 0.08);">
-                                <td>⭐ <strong>Audited Munger: Dynamic Moat Exit (M &ge; 1.0)</strong></td>
+                                <td>⭐ <strong>Munger Factor: Dynamic Moat Exit (Research Dataset)</strong></td>
                                 <td style="text-align: right; color: #34d399; font-weight: 700;" class="mono">23.69%</td>
                                 <td style="text-align: right; color: #f87171;" class="mono">-63.5%</td>
                                 <td style="text-align: right; color: #34d399; font-weight: 700;" class="mono">$541,915</td>
-                                <td style="text-align: center;"><span class="badge badge-strike" style="font-weight: 700;">9.4x Buffett</span></td>
-                            </tr>
-                            <tr style="background: rgba(139, 92, 246, 0.08);">
-                                <td>🚀 <strong>Audited Munger: 80/20 Options Call Overlay</strong></td>
-                                <td style="text-align: right; color: #c084fc; font-weight: 700;" class="mono">27.95%</td>
-                                <td style="text-align: right; color: #38bdf8;" class="mono">-42.5%</td>
-                                <td style="text-align: right; color: #c084fc; font-weight: 700;" class="mono">$1,024,435</td>
-                                <td style="text-align: center;"><span class="badge badge-boost" style="font-weight: 700;">17.7x Buffett</span></td>
+                                <td style="text-align: center;"><span class="badge badge-strike" style="font-weight: 700;">Illustrative</span></td>
                             </tr>
                             <tr style="color: var(--text-muted);">
-                                <td>🛡️ Fully Haircutted (-350 bps Academic Survivorship Penalty)</td>
+                                <td>🛡️ Parametric Stress Test (-350 bps Academic Survivorship Haircut)</td>
                                 <td style="text-align: right;" class="mono">20.19%</td>
                                 <td style="text-align: right;" class="mono">-63.5%</td>
                                 <td style="text-align: right;" class="mono">$316,235</td>
-                                <td style="text-align: center;"><span class="badge badge-watchlist">5.5x Buffett</span></td>
+                                <td style="text-align: center;"><span class="badge badge-watchlist">Stress Test</span></td>
                             </tr>
                         </tbody>
                     </table>
                 </div>
             </div>
 
-            <!-- Bias Deconstruction Card -->
-            <div style="background: rgba(0,0,0,0.3); border: 1px solid var(--border-color); border-radius: 8px; padding: 1rem; margin-bottom: 1.25rem;">
-                <h4 style="font-size: 0.85rem; color: #fbbf24; margin-bottom: 6px;">🔍 CRITICAL AUDIT: WHY PRELIMINARY TESTS SHOWED $3.7M (AND WHY REALITY IS $542K)</h4>
+            <!-- Methodology Scope & Data Caveats Card -->
+            <div style="background: rgba(0,0,0,0.3); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 8px; padding: 1rem; margin-bottom: 1.25rem;">
+                <h4 style="font-size: 0.85rem; color: #fbbf24; margin-bottom: 6px;">⚠️ METHODOLOGICAL SCOPE &amp; BACKTEST CAVEATS</h4>
                 <ul style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.5; margin: 0; padding-left: 1.2rem;">
-                    <li><strong>Lookahead Bias in Fundamentals (+410 bps):</strong> Preliminary unadjusted scripts used 2026 static 5-year sales growth and ROIC back in 2008. In causal mode, we enforce a strict 45-day SEC 10-Q/10-K filing lag.</li>
-                    <li><strong>Survivorship Bias (+350 bps):</strong> Testing only 2026 index survivors omits 2008 bank collapses (Lehman, Bear Stearns, WaMu) and secular bankruptcies (Sears, Kodak). In causal mode, we enforce a 30% delisting haircut and test an expanded historical universe.</li>
-                    <li><strong>Arithmetic Signal-Averaging Flaw (+580 bps distortion):</strong> Taking the simple mean of 4,491 overlapping 1-year trade signals treats them as if cash is infinite. A cash-constrained 7-stock portfolio compounds geometrically (<em>g</em> &approx; &mu; &minus; &frac12;&sigma;&sup2;).</li>
+                    <li><strong>Survivorship Bias:</strong> The bundled local price caches contain surviving index constituents only (0 historical delisted/bankrupt tickers). The <code>-350 bps</code> row above is a parametric academic sensitivity haircut, not a direct delisting replay.</li>
+                    <li><strong>Point-in-Time Fundamentals:</strong> Quarterly EPS enforces a 45-day SEC reporting lag (1999–2026), while non-EPS pillars (5Y Sales CAGR, ROIC, Net Debt/EBITDA) and pre-1999 dates rely on snapshot fundamental proxies.</li>
+                    <li><strong>Options &amp; Signal Averaging:</strong> Hardcoded linear-blend options estimates have been removed; treat historical multi-decade numbers as directional research illustrations rather than audited live performance. A cash-constrained portfolio compounds geometrically (<em>g</em> &approx; &mu; &minus; &frac12;&sigma;&sup2;).</li>
                 </ul>
             </div>
 
             <div style="display: flex; justify-content: space-between; align-items: center;">
                 <span style="font-size: 0.76rem; color: var(--text-muted);">
-                    Data verified against 14,320 trading days &bull; Zero lookahead &bull; SEC lag enforced.
+                    Illustrative research run on bundled dataset &bull; Live scanner uses real-time quotes &amp; Net Debt/EBITDA &le; 2.5x.
                 </span>
                 <button class="btn-action btn-secondary" id="btn-modal-close-buffett">Close</button>
             </div>
