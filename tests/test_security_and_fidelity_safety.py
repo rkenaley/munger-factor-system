@@ -240,3 +240,20 @@ def test_phase2_options_skew_zero_cash_coi_drift_and_daily_trades() -> None:
     assert all(o.action != "WRITE_COVERED_CALL" for o in orders)
     assert all(o.ticker not in ("ARE", "SCHD") for o in orders)
 
+
+def test_web_ui_vendored_chartjs_and_unified_mcp() -> None:
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "web" / "index.html").read_text(encoding="utf-8")
+    assert "vendor/chart.umd.min.js" in html
+    assert "cdn.jsdelivr.net" not in html
+    assert "\\mathcal{M}" not in html
+    assert (root / "web" / "vendor" / "chart.umd.min.js").exists()
+
+    from fidelity_control.mcp_server import TOOLS, handle_call_tool
+
+    tool_names = {t["name"] for t in TOOLS}
+    assert "screen_munger_candidates" in tool_names
+    res = handle_call_tool("check_munger_gating", {"ticker": "LLY"})
+    assert "not found" in res[0]["text"].lower()  # COI-excluded LLY blocked in unified MCP!
+
+

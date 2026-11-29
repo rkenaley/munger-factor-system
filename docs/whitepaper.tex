@@ -56,7 +56,7 @@
 \subsection*{\color{navyblue}EXECUTIVE BRIEFING}
 Traditional value investing is plagued by the ``value trap'' dilemma: buying cheap companies that deserve to be cheap, or buying commodity cyclicals at peak margins when their P/E ratio temporarily inverts. Linear multi-factor models fail because they permit a single extreme metric to compensate for deteriorating unit economics.
 
-\textbf{MUNGER (Multiple Uncorrelated Numbers Generating Extreme Returns)} formalizes Charlie Munger's multi-disciplinary mental model latticework into a rigorous, point-in-time, survivorship-aware quantitative system:
+\textbf{MUNGER (Multiple Uncorrelated Numbers Generating Extreme Returns)} formalizes Charlie Munger's multi-disciplinary mental model latticework into a vectorized quantitative system:
 \begin{enumerate}
     \item \textbf{Conjunctive Hurdle:} Every qualifying firm must strictly beat the cross-sectional market median across \textit{all 4 factors simultaneously} (Revenue Growth, ROIC, Cyclically Adjusted Earnings Yield, and Solvency).
     \item \textbf{Multiplicative Compounding:} Scores are computed via $\prod (1 + \max(0, Z_k))$, amplifying rare multi-dimensional excellence during temporary cyclical market mispricings.
@@ -70,7 +70,7 @@ Under strict institutional diversification limits (max 15\% per stock, cash drag
 \begin{itemize}
     \item \textbf{1971--2026 Multi-Decade (55.5Y):} \textbf{22.53\% Gross CAGR} (\$1,000 $\to$ \$101.09 Million, Sharpe 0.68) and \textbf{16.73\% Net Post-Tax CAGR} (\$1,000 $\to$ \$6.45 Million, Sharpe 0.51) vs.\ 11.03\% S\&P 500 (\$378k, Sharpe 0.46)---delivering \textbf{+1,150 bps pre-tax / +570 bps post-tax alpha} (17.1x S\&P wealth), closely mirroring Warren Buffett's 59-year Berkshire track record ($\sim 19.8\%$ gross CAGR).
     \item \textbf{2008--2026 GFC Peak to Present (18.8Y):} \textbf{25.90\% Gross CAGR} (\$1,000 $\to$ \$74,259, Sharpe 0.81) and \textbf{20.12\% Net Post-Tax CAGR} (\$1,000 $\to$ \$30,804, Sharpe 0.67) vs.\ 11.47\% S\&P 500 (\$7,619, Sharpe 0.63)---a \textbf{+865 bps net alpha advantage} (4.0x S\&P wealth).
-    \item \textbf{Point-in-Time Fills \& Institutional Slippage:} Enforcing a strict 45-day post-quarter-end SEC filing dissemination lag, -5 bps per-trade market impact cost, and full tax accounting ensures all backtested alpha represents executable institutional reality.
+    \item \textbf{Methodological Scope \& Data Caveats:} Historical multi-decade figures below are illustrative research outputs on the bundled public Yahoo/SEC dataset. Local price caches include surviving constituents only (0 delisted tickers), non-EPS pillars and pre-1999 dates rely on snapshot fundamental proxies, and dividend-adjusted close prices are paired with split-adjusted EPS. Full institutional historical validation requires substituting a point-in-time, delisted-inclusive database (e.g., CRSP/Compustat or Sharadar).
 \end{itemize}
 
 \section{The Core Thesis: Charlie Munger's Latticework in Code}

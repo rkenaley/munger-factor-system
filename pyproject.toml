@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "munger-factor-system"
 version = "2.4.0"
-description = "Audited, Vectorized Quantitative Munger Factor System, Fidelity Control Center & IBKR Dual-Tranche Bot"
+description = "Audited, Vectorized Quantitative Munger Factor System, Fidelity Control Center & IBKR/Alpaca Tax-Aware Bot"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -27,8 +27,8 @@ dev = [
 ]
 
 [tool.setuptools]
-package-dir = {"" = ".", "fidelity_control" = "src/fidelity_control", "ibkr_bot" = "src/ibkr_bot"}
-packages = ["fidelity_control", "ibkr_bot"]
+package-dir = {"" = ".", "fidelity_control" = "src/fidelity_control", "ibkr_bot" = "src/ibkr_bot", "alpaca_bot" = "src/alpaca_bot"}
+packages = ["fidelity_control", "ibkr_bot", "alpaca_bot"]
 py-modules = [
     "munger_engine",
     "run_survivorship_free_backtest",
@@ -52,3 +52,4 @@ munger-scan = "scan_strike_zone:main"
 munger-test = "test_causality_and_performance:main"
 fidelity-control = "fidelity_control.cli:main"
 ibkr-bot = "ibkr_bot.cli:main"
+alpaca-bot = "alpaca_bot.cli:main"

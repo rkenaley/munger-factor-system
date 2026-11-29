@@ -15,4 +15,17 @@ Architecture validated by ruthless adversarial backtesting & Quant Critic #1:
     conviction only (zero automated single-stock churn).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+from .alpaca_broker import AlpacaBroker
+from .config import AlpacaConnectionConfig, BotConfig, BrokerType, ExecutionMode, build_alpaca_config, build_default_config
+
+__all__ = [
+    "AlpacaBroker",
+    "AlpacaConnectionConfig",
+    "BotConfig",
+    "BrokerType",
+    "ExecutionMode",
+    "build_alpaca_config",
+    "build_default_config",
+]

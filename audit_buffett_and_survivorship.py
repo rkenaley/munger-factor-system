@@ -293,8 +293,7 @@ def run_comprehensive_audit():
             "munger_dynamic_wealth_10k": round(dyn_post_wealth_08, 2),
             "munger_haircutted_cagr": round(cagr_haircutted_08 * 100, 2),
             "munger_haircutted_wealth_10k": round(wealth_haircutted_08, 2),
-            "munger_8020_overlay_cagr": round(overlay_cagr_08 * 100, 2),
-            "munger_8020_overlay_wealth_10k": round(overlay_wealth_08, 2)
+            "munger_8020_overlay_note": "Removed hardcoded linear blend; run dedicated options simulator for live/historical spread evaluation."
         },
         "period_1996_2026": {
             "years": round(years_1996, 1),

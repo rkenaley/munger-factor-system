@@ -17,12 +17,19 @@
 
 Traditional value investing is broken by the **value trap** dilemma: buying cheap stocks that deserve to be cheap. Standard quantitative factor models (Fama-French, Carhart) commit an elementary mathematical error: they rely on *additive linear equations* ($w_1 Z_{\text{Value}} + w_2 Z_{\text{Quality}}$). This allows dying businesses with crushing debt and collapsing revenue to qualify as "cheap buys" simply because their share price crashed.
 
-**MUNGER** translates Charlie Munger’s multi-disciplinary mental model latticework into a rigorous, survivorship-free quantitative engine:
-1. **Conjunctive Median Hurdle:** A firm must strictly meet or exceed the cross-sectional market median ($Z_k \ge 0$) across **all four fundamental pillars** simultaneously (Revenue Growth, ROIC, Earnings Yield, and Solvency). Zero tolerance for balance sheet or unit-economic weakness.
-2. **Multiplicative Compounding:** Scores are computed via $\mathcal{M}_i = \prod (1 + \max(0, Z_{i,k}))$, exponentially rewarding companies experiencing temporary valuation dislocations while maintaining elite return on capital.
-3. **Dynamic Tax Deferral:** Positions are held for at least 1 year (qualifying for long-term capital gains) and liquidated when any factor drops below median. This unlocks the **Compounding Paradox of Tax Deferral**, cutting annual tax drag by **108 bps/year** and producing **+\$1.19 Million (+22.7%) more spendable wealth** over multi-decade horizons than mechanical rebalancing.
-4. **Institutional Slippage Realism:** Fills model conservative **-5 bps per-trade market impact** and an audited **30% delisting haircut**, eliminating synthetic execution credits.
-5. **Options Supercharger:** 90–120 DTE vertical bull call spreads ($95\text{C}/110\text{C}$) achieve a **14.1x capital efficiency** with near-zero theta decay and a capped -19.10% black swan drawdown in an 80/20 Treasury-backed allocation.
+**MUNGER** translates Charlie Munger’s multi-disciplinary mental model latticework into a vectorized quantitative engine:
+1. **Conjunctive Median Hurdle:** A firm must strictly meet or exceed the cross-sectional market median ($Z_k \ge 0$) across **all four fundamental pillars** simultaneously (Revenue Growth, ROIC, Earnings Yield, and Net Debt/EBITDA Solvency). Zero tolerance for balance sheet or unit-economic weakness.
+2. **Multiplicative Compounding:** Scores are computed via $\mathcal{M}_i = \prod (1 + \max(0, Z_{i,k}))$, exponentially rewarding companies experiencing temporary valuation dislocations while maintaining elite return on capital (live Strike-Zone threshold: $\mathcal{M} \ge 2.0$).
+3. **Dynamic Tax Deferral:** Positions are held for over 1 full calendar year (IRC §1222(3) long-term capital gains) and liquidated when fundamental quality decays below median.
+4. **Institutional Slippage Realism:** Fills model conservative **-5 bps per-trade market impact** and a **30% delisting haircut** hook for historical datasets that include delisted constituents.
+5. **Options Overlay:** Supports both live VRP-gated European cash-settled `XSP` Put Credit Spreads (via IBKR `BAG` or Alpaca Level 3 `mleg`) and illustrative call-spread/collar analytics.
+
+> [!IMPORTANT]
+> **Methodological Scope & Backtest Caveats:** The historical 1971–2026 and 2008–2026 backtest figures shown below are **illustrative research runs on the bundled public dataset**, not audited point-in-time live performance:
+> - **Survivorship Bias:** The bundled local price caches (`historical_prices_1970_2026.pkl.xz`, `sp900_prices_2001_2026.pkl.xz`) contain current surviving constituents only (0 historical delisted/bankrupt tickers), so the 30% delisting haircut does not fire until delisted constituents are added (e.g., via Sharadar/CRSP/Norgate).
+> - **Point-in-Time Fundamentals:** While quarterly EPS filings enforce a 45-day reporting lag where available (1999–2026), non-EPS pillars (5Y Sales CAGR, ROIC, Net Debt/EBITDA) and pre-1999 dates rely on snapshot fundamental proxies.
+> - **Price/EPS Scale:** Total-return dividend-adjusted close prices are paired with split-adjusted EPS in historical earnings-yield ratios; live screening uses current unadjusted spot prices and live fundamentals.
+> - Do not rely on historical multi-decade CAGRs as forward-looking performance proof without substituting a point-in-time, delisted-inclusive institutional dataset.
 
 ### One-Command Turnkey Reproduction
 Clone and run the complete scientific verification pipeline (verifies datasets, runs 1971–2026 backtests, calculates the Alpha Uplift Bridge, and checks all figures):
@@ -42,9 +49,9 @@ uv run python reproduce_all.py
 
 ---
 
-## 2. Audited Empirical Compounding (1971–2026)
+## 2. Illustrative Empirical Compounding (1971–2026 Research Dataset)
 
-All simulations enforce institutional realism: **maximum 15% allocation per stock** (minimum 7 positions to be fully invested), cash drag on unallocated capital (3-Month Treasury yield), and zero survivorship bias across 176 verified historical corporate constituents.
+Simulations enforce **maximum 15% allocation per stock** (minimum 7 positions to be fully invested), cash drag on unallocated capital (3-Month Treasury yield), and -5 bps slippage across the bundled constituent cache *(see Methodological Scope & Backtest Caveats above regarding survivorship and static snapshot fundamentals)*.
 
 ```
                            AUDITED COMPONENT PERFORMANCE SUMMARY
@@ -106,7 +113,7 @@ By isolating each component layer under institutional 15% caps across 176 verifi
                    │ YES                         │ NO
                    ▼                             ▼
        M = Prod (1 + max(0, Z_k))          Score = 0.0
-         Filter: M >= 12.0x                (Discard: Value Trap)
+         Filter: M >= 2.0x                 (Discard: Value Trap)
 ```
 
 | Factor Pillar | Metric Name | Mathematical Formula | Economic Rationale | Hurdle Threshold |
@@ -211,11 +218,42 @@ Directly ingests SEC Form 4 XML filings via `edgartools` (falling back to `finvi
 Drop any Fidelity `Portfolio_Positions_*.csv` export into your repository root or `data/` folder and execute `uv run python scan_strike_zone.py`. The engine:
 1. Strips core money-market sweep rows (`SPAXX**`, `FDRXX**`, `FCASH**`).
 2. Overlays live intraday quotes over stale CSV prices.
-3. Computes holding duration against the 365-day LTCG threshold.
+3. Computes holding duration against the exact IRC §1222(3) > 1 full calendar year LTCG rule (and fails closed with `HOLD / VERIFY LOTS` whenever `Date Acquired` is absent from the CSV).
 4. Generates exact institutional execution orders:
    - **`STRONG HOLD / ADD`**: Tier-1 Compounder in Strike Zone ($\mathcal{M} \ge 2.0$ and passed all factor hurdles).
+   - **`HOLD / VERIFY LOTS`**: Missing acquisition date on a taxable lot (prevents accidental short-term capital gains liquidation).
    - **`HOLD FOR TAX DEFERRAL (Xd to LTCG)`**: Sub-hurdle score with short-term capital gains; defers sale until LTCG reclassification to avoid ordinary income tax drag.
-   - **`SELL (MOC)`**: Position is either LTCG (safe to harvest at Market-On-Close) or has an unrealized loss (immediate tax-loss harvest with zero tax drag).
+   - **`SELL (MOC)`**: Position is confirmed LTCG (safe to harvest at Market-On-Close) or has an unrealized loss (immediate tax-loss harvest with zero tax drag).
+
+---
+
+## 7B. Automated Tax-Aware Trading Bots (IBKR & Alpaca)
+
+Both brokers share the same hardened execution engine, SQLite idempotent ledger, COI exclusion firewall, IRS 61-day cross-broker wash-sale locks, automated cross-index Tax-Loss Harvesting (`ITOT/SCHB`, `SCHG/VUG`), `SGOV` cash sweep, and strictly VRP-gated European cash-settled `XSP` Put Credit Spreads. Both CLIs default strictly to `--mode dry-run` (local simulation).
+
+| Feature | IBKR (`ibkr-bot`) | Alpaca (`alpaca-bot`) |
+| :--- | :--- | :--- |
+| **Account Support** | Dual-Tranche (**Taxable + Roth IRA**) | **Taxable only** (Roth IRA explicitly blocked at config validation) |
+| **API / Transport** | IB Gateway / TWS (`ib_async`, ports `4002` paper / `4001` live) | REST Trading API v2 + Market Data API (`requests`, `paper-api.alpaca.markets` / `api.alpaca.markets`) |
+| **XSP Spreads** | Guaranteed SMART `BAG` combo (`lmtPrice = -credit`) | Level 3 `order_class="mleg"` (`limit_price = -credit`, `sell_to_open`/`buy_to_open`) |
+| **Auth / Live Gate** | `IBKR_LIVE_CONFIRM_TOKEN=DEPLOY_LIVE_IBKR` + `--confirm-live` + 90d paper soak | `APCA_API_KEY_ID` + `APCA_API_SECRET_KEY` + `ALPACA_LIVE_CONFIRM_TOKEN=DEPLOY_LIVE_ALPACA` + `--confirm-live` + 90d paper soak |
+
+```bash
+# Alpaca dry-run (no API keys required)
+uv run alpaca-bot --mode dry-run --equity 100000
+
+# Alpaca paper trading (core ETFs + TLH + SGOV + Level 3 XSP overlay)
+export APCA_API_KEY_ID="PK..."
+export APCA_API_SECRET_KEY="..."
+uv run alpaca-bot --mode paper
+
+# Alpaca paper trading without Level 3 options (core ETF + TLH + SGOV sweep only)
+uv run alpaca-bot --mode paper --disable-xsp-overlay
+
+# IBKR Dual-Tranche (Taxable + Roth IRA) dry-run or paper
+uv run ibkr-bot --mode dry-run
+uv run ibkr-bot --mode paper --taxable-account DU123456 --roth-account DU654321
+```
 
 ---
 

@@ -13,8 +13,9 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from .alpaca_broker import AlpacaBroker
 from .broker import BrokerInterface, IBKRBroker, SimulatedBroker
-from .config import BotConfig, ExecutionMode, TrancheConfig
+from .config import BotConfig, BrokerType, ExecutionMode, TrancheConfig
 from .ledger import StateLedger
 from .models import (
     AccountSnapshot,
@@ -113,6 +114,8 @@ class DualTrancheBotEngine:
             self.broker = broker
         elif config.mode == ExecutionMode.DRY_RUN:
             self.broker = SimulatedBroker(config)
+        elif config.broker == BrokerType.ALPACA:
+            self.broker = AlpacaBroker(config)
         else:
             self.broker = IBKRBroker(config)
 
@@ -339,11 +342,19 @@ class DualTrancheBotEngine:
                         all_syms.extend(sorted(tr_c.allowed_equity_symbols))
                     self.broker.refresh_live_quotes(all_syms, mkt)
 
-                chain_tuple = (
-                    xsp_chain_tuple
-                    if xsp_chain_tuple is not None
-                    else fetch_xsp_put_chain(self.config, mkt, run_date)
-                )
+                if xsp_chain_tuple is not None:
+                    chain_tuple = xsp_chain_tuple
+                else:
+                    broker_chain = (
+                        self.broker.fetch_live_xsp_chain(run_date, mkt)
+                        if self.config.mode != ExecutionMode.DRY_RUN
+                        else None
+                    )
+                    chain_tuple = (
+                        broker_chain
+                        if broker_chain is not None
+                        else fetch_xsp_put_chain(self.config, mkt, run_date)
+                    )
 
                 tranche_reports: List[Dict[str, Any]] = []
                 for tranche in self.config.tranches:
@@ -482,6 +493,7 @@ class DualTrancheBotEngine:
                 report = {
                     "generated_at": datetime.now(timezone.utc).isoformat(),
                     "trade_date": run_date.isoformat(),
+                    "broker": self.config.broker.value,
                     "mode": self.config.mode.value,
                     "db_path": str(self.config.effective_db_path),
                     "paper_soak": self.ledger.get_paper_soak_metrics(self.config.paper_soak_db_path),
@@ -616,8 +628,10 @@ class DualTrancheBotEngine:
                     pass
                 raise
 
-        _atomic_write(out_dir / f"ibkr_bot_report_{safe_mode}.json", json_text)
-        _atomic_write(out_dir / "ibkr_bot_report.json", json_text)
+        prefix = self.config.report_prefix
+        broker_title = "Alpaca Tax-Aware Bot" if self.config.broker == BrokerType.ALPACA else "IBKR Dual-Tranche Bot"
+        _atomic_write(out_dir / f"{prefix}_report_{safe_mode}.json", json_text)
+        _atomic_write(out_dir / f"{prefix}_report.json", json_text)
 
         mkt = report["market_regime"]
         vrp_str = f"{mkt['vrp_vol_pts']:+.2f}" if mkt["vrp_vol_pts"] is not None else "N/A"
@@ -625,7 +639,7 @@ class DualTrancheBotEngine:
         tr_str = f"{mkt['vix_term_ratio']:.3f}" if mkt["vix_term_ratio"] is not None else "N/A"
 
         lines: List[str] = [
-            f"# IBKR Dual-Tranche Bot Digest ({report['trade_date']} | Mode: `{report['mode']}`)",
+            f"# {broker_title} Digest ({report['trade_date']} | Broker: `{report['broker']}` | Mode: `{report['mode']}`)",
             "",
             "## Market & Volatility Regime",
             f"- **SPY / XSP Spot:** `${mkt['spy_spot']:.2f}` / `${mkt['xsp_spot']:.2f}`",
@@ -667,5 +681,5 @@ class DualTrancheBotEngine:
                 lines.append(f"- **`{item['symbol']}`** (`{item['status']}`): {item['note']}")
 
         md_text = "\n".join(lines) + "\n"
-        _atomic_write(out_dir / f"ibkr_bot_report_{safe_mode}.md", md_text)
-        _atomic_write(out_dir / "ibkr_bot_report.md", md_text)
+        _atomic_write(out_dir / f"{prefix}_report_{safe_mode}.md", md_text)
+        _atomic_write(out_dir / f"{prefix}_report.md", md_text)

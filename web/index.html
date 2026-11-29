@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MUNGER FACTOR TERMINAL - Quantitative Discovery & Fidelity Order Engine</title>
     <link rel="stylesheet" href="styles.css">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="vendor/chart.umd.min.js"></script>
 </head>
 <body>
     <div class="app-container">
@@ -16,7 +16,7 @@
                     <div class="brand-icon">⚡</div>
                     <div>
                         <h1 class="brand-title">MUNGER FACTOR TERMINAL</h1>
-                        <p class="brand-subtitle">Quantitative Compounder Discovery & Fidelity Order Engine (v2.3.0)</p>
+                        <p class="brand-subtitle">Quantitative Compounder Discovery &amp; Fidelity Order Engine (v2.4.0)</p>
                     </div>
                 </div>
 
@@ -242,17 +242,17 @@
                         <!-- Master Multiplier Slider -->
                         <div class="control-group" style="grid-column: span 2; background: rgba(59, 130, 246, 0.04); border-color: rgba(59, 130, 246, 0.25);">
                             <div class="control-label-row">
-                                <span class="control-label" style="font-size: 0.95rem; font-weight: 600; color: #93c5fd;">🎯 Minimum Munger Multiplier ($\mathcal{M}_{\text{clean}}$):</span>
+                                <span class="control-label" style="font-size: 0.95rem; font-weight: 600; color: #93c5fd;">🎯 Minimum Munger Multiplier (M<sub>clean</sub>):</span>
                                 <span class="control-value-badge" id="val-min-munger" style="font-size: 1rem; padding: 4px 12px;">2.0x</span>
                             </div>
                             <input type="range" class="slider-input" id="slider-min-munger" min="1.0" max="12.0" step="0.1" value="2.0">
-                            <span class="control-hint">The Charlie Munger Strike-Zone threshold. A score of $\ge 2.0\times$ signifies simultaneous elite growth, superior ROIC, fair valuation, and strong solvency.</span>
+                            <span class="control-hint">The Charlie Munger Strike-Zone threshold. A score of &ge; 2.0&times; signifies simultaneous elite growth, superior ROIC, fair valuation, and strong solvency.</span>
                         </div>
 
                         <!-- Pillar 1: 5Y Sales Growth -->
                         <div class="control-group">
                             <div class="control-label-row">
-                                <span class="control-label">📈 Pillar 1: Min 5-Year Revenue CAGR ($g$):</span>
+                                <span class="control-label">📈 Pillar 1: Min 5-Year Revenue CAGR (<em>g</em>):</span>
                                 <span class="control-value-badge" id="val-min-sales5y">10.0%</span>
                             </div>
                             <input type="range" class="slider-input" id="slider-min-sales5y" min="0" max="35" step="1" value="10">
@@ -262,7 +262,7 @@
                         <!-- Pillar 2: ROIC -->
                         <div class="control-group">
                             <div class="control-label-row">
-                                <span class="control-label">🏆 Pillar 2: Min Return on Invested Capital ($r$):</span>
+                                <span class="control-label">🏆 Pillar 2: Min Return on Invested Capital (<em>r</em>):</span>
                                 <span class="control-value-badge" id="val-min-roic">15.0%</span>
                             </div>
                             <input type="range" class="slider-input" id="slider-min-roic" min="5" max="45" step="1" value="15">
@@ -272,7 +272,7 @@
                         <!-- Pillar 3: Max P/E -->
                         <div class="control-group">
                             <div class="control-label-row">
-                                <span class="control-label">💵 Pillar 3: Max Price-to-Earnings Ratio ($y$):</span>
+                                <span class="control-label">💵 Pillar 3: Max Price-to-Earnings Ratio (<em>y</em>):</span>
                                 <span class="control-value-badge" id="val-max-pe">35.0x</span>
                             </div>
                             <input type="range" class="slider-input" id="slider-max-pe" min="12" max="75" step="1" value="35">
@@ -282,22 +282,22 @@
                         <!-- Pillar 4: Max Net Debt / EBITDA -->
                         <div class="control-group">
                             <div class="control-label-row">
-                                <span class="control-label">🛡️ Pillar 4: Max Net Debt / EBITDA ($s$):</span>
+                                <span class="control-label">🛡️ Pillar 4: Max Net Debt / EBITDA (<em>s</em>):</span>
                                 <span class="control-value-badge" id="val-max-de">2.5x</span>
                             </div>
                             <input type="range" class="slider-input" id="slider-max-de" min="0.5" max="6.0" step="0.1" value="2.5">
-                            <span class="control-hint">Operating cash solvency (Median: 1.06x). Replaces distorted Book D/E with buyback-immune cash coverage ($\text{Net Debt} = \text{Total Debt} - \text{Cash}$). $\le 2.5\text{x}$ is institutional investment-grade safety.</span>
+                            <span class="control-hint">Operating cash solvency (Median: 1.06x). Replaces distorted Book D/E with buyback-immune cash coverage (Net Debt = Total Debt &minus; Cash). &le; 2.5x is institutional investment-grade safety.</span>
                         </div>
                     </div>
 
                     <!-- Gating Checkboxes -->
-                    <h3 style="font-size: 0.92rem; margin-bottom: 0.75rem; color: var(--text-secondary);">LOGIC GATING & CYCLICAL IMMUNIZATION CHECKBOXES</h3>
+                    <h3 style="font-size: 0.92rem; margin-bottom: 0.75rem; color: var(--text-secondary);">LOGIC GATING &amp; CYCLICAL IMMUNIZATION CHECKBOXES</h3>
                     <div class="grid-3">
                         <label class="toggle-card active" id="chk-conjunctive-card">
                             <input type="checkbox" id="chk-conjunctive" checked>
                             <div class="toggle-card-content">
                                 <div class="toggle-title">⚔️ Strict Conjunctive Hurdle</div>
-                                <div class="toggle-desc">Must beat the cross-sectional median ($Z_k \ge 0$) on <strong>Growth, ROIC, Yield, and Solvency</strong> simultaneously. Failing any single pillar crushes score to 0.0.</div>
+                                <div class="toggle-desc">Must beat the cross-sectional median (<em>Z</em><sub>k</sub> &ge; 0) on <strong>Growth, ROIC, Yield, and Solvency</strong> simultaneously. Failing any single pillar crushes score to 0.0.</div>
                             </div>
                         </label>
 
@@ -426,7 +426,7 @@
                     <div class="kpi-card emerald">
                         <div class="kpi-label">Strike Zone Quality</div>
                         <div class="kpi-value" id="kpi-strike-zone" style="color: #34d399;">2</div>
-                        <div class="kpi-desc">$\mathcal{M}_{\text{clean}} \ge 2.0$ &amp; All 4 Hurdles</div>
+                        <div class="kpi-desc">M<sub>clean</sub> &ge; 2.0 &amp; All 4 Hurdles</div>
                     </div>
 
                     <div class="kpi-card rose">
@@ -1111,7 +1111,7 @@
                 <ul style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.5; margin: 0; padding-left: 1.2rem;">
                     <li><strong>Lookahead Bias in Fundamentals (+410 bps):</strong> Preliminary unadjusted scripts used 2026 static 5-year sales growth and ROIC back in 2008. In causal mode, we enforce a strict 45-day SEC 10-Q/10-K filing lag.</li>
                     <li><strong>Survivorship Bias (+350 bps):</strong> Testing only 2026 index survivors omits 2008 bank collapses (Lehman, Bear Stearns, WaMu) and secular bankruptcies (Sears, Kodak). In causal mode, we enforce a 30% delisting haircut and test an expanded historical universe.</li>
-                    <li><strong>Arithmetic Signal-Averaging Flaw (+580 bps distortion):</strong> Taking the simple mean of 4,491 overlapping 1-year trade signals treats them as if cash is infinite. A cash-constrained 7-stock portfolio compounds geometrically ($g \approx \mu - \frac{1}{2}\sigma^2$).</li>
+                    <li><strong>Arithmetic Signal-Averaging Flaw (+580 bps distortion):</strong> Taking the simple mean of 4,491 overlapping 1-year trade signals treats them as if cash is infinite. A cash-constrained 7-stock portfolio compounds geometrically (<em>g</em> &approx; &mu; &minus; &frac12;&sigma;&sup2;).</li>
                 </ul>
             </div>
 

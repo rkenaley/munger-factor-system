@@ -33,7 +33,7 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import BotConfig, ExecutionMode, TrancheConfig
+from .config import BotConfig, BrokerType, ExecutionMode, TrancheConfig
 from .ledger import StateLedger
 from .models import (
     AccountSnapshot,
@@ -264,6 +264,12 @@ class BrokerInterface(ABC):
         """Optional hook to overlay live broker quotes onto MarketRegime before order sizing."""
         return None
 
+    def fetch_live_xsp_chain(
+        self, trade_date: Any, regime: MarketRegime
+    ) -> Optional[Tuple[Optional[str], Optional[int], Optional[Any], bool]]:
+        """Optional hook to pull live XSP option chains directly from the broker in PAPER/LIVE modes."""
+        return None
+
     @abstractmethod
     def submit_order(self, intent: OrderIntent, regime: MarketRegime) -> ExecutionResult:
         ...
@@ -363,7 +369,7 @@ class SimulatedBroker(BrokerInterface):
                     broker_order_id=sim_id,
                     message=f"Simulated SELL fill ${fill_px:.2f} below limit ${intent.limit_price:.2f}.",
                 )
-            comm = max(0.35, 0.0035 * intent.quantity)
+            comm = 0.0 if self.config.broker == BrokerType.ALPACA else max(0.35, 0.0035 * intent.quantity)
             notional = fill_px * intent.quantity
             if intent.action == "BUY":
                 self._cash[acct] = self._cash.get(acct, 0.0) - notional - comm
@@ -396,8 +402,18 @@ class SimulatedBroker(BrokerInterface):
             )
 
         if intent.asset_class == AssetClass.OPTION_COMBO:
-            spec = build_ibkr_combo_order_spec(intent)
-            comm = 0.65 * len(intent.legs) * intent.quantity
+            if self.config.broker == BrokerType.ALPACA:
+                from .alpaca_broker import build_alpaca_mleg_order_payload
+
+                spec = build_alpaca_mleg_order_payload(intent)
+                comm = 0.0  # Alpaca $0 base options commission
+                signed_display = float(spec["limit_price"])
+                broker_tag = "Alpaca mleg"
+            else:
+                spec = build_ibkr_combo_order_spec(intent)
+                comm = 0.65 * len(intent.legs) * intent.quantity
+                signed_display = float(spec["signed_limit_price"])
+                broker_tag = "IBKR BAG"
             mid = float(intent.estimated_mid_price or intent.limit_price)
             slip = self.option_slippage_per_leg * len(intent.legs)
             if intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD:
@@ -416,7 +432,7 @@ class SimulatedBroker(BrokerInterface):
                     slippage_bps=round(slip_bps, 2),
                     message=(
                         f"Simulated XSP OPEN {intent.quantity}x credit spread @ ${fill_credit:.2f} cr "
-                        f"(IBKR BAG lmtPrice={spec['signed_limit_price']:+.2f})"
+                        f"({broker_tag} limit_price={signed_display:+.2f})"
                     ),
                     raw_order_spec=spec,
                 )
@@ -436,7 +452,7 @@ class SimulatedBroker(BrokerInterface):
                     slippage_bps=round(slip_bps, 2),
                     message=(
                         f"Simulated XSP CLOSE {intent.quantity}x credit spread @ ${fill_debit:.2f} dr "
-                        f"(IBKR BAG lmtPrice={spec['signed_limit_price']:+.2f})"
+                        f"({broker_tag} limit_price={signed_display:+.2f})"
                     ),
                     raw_order_spec=spec,
                 )

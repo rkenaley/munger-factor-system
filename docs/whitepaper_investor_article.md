@@ -22,7 +22,9 @@ $$\text{Score} = w_1 Z_{\text{Value}} + w_2 Z_{\text{Quality}} + w_3 Z_{\text{Mo
 
 In an additive world, a dying legacy business with crushing debt, declining revenues, and cratering return on capital can easily qualify as a "top decile value buy" simply because its share price crashed $70\%$ (giving it a massive positive $Z_{\text{Value}}$ that mathematically overpowers its structural decay). This is how algorithms ended up overweighting Intel (`INTC`) at $\$50$, $\$40$, and $\$30$ while its competitive moat evaporated.
 
-The **MUNGER Factor Strategy** translates Charlie Munger’s multi-disciplinary latticework of mental models into an audited, zero-lookahead, survivorship-free quantitative engine:
+The **MUNGER Factor Strategy** translates Charlie Munger’s multi-disciplinary latticework of mental models into a vectorized quantitative engine:
+
+> **Methodological Caveat:** Historical 1971–2026 and 2008–2026 backtest metrics in this memorandum are illustrative research outputs run on the bundled public dataset. Local price caches contain surviving constituents only (0 delisted tickers), non-EPS pillars and pre-1999 dates use snapshot fundamental proxies, and dividend-adjusted prices are paired with split-adjusted EPS. Treat historical CAGRs as directional research illustrations rather than audited point-in-time live performance.
 
 1. **The Conjunctive Hurdle:** A company must strictly beat the cross-sectional market median ($Z_k \ge 0$) across **all four fundamental pillars simultaneously**: Top-Line Growth ($g$), Capital Efficiency ($r$), Earnings Yield ($y$), and Solvency ($s$). If a business has weak unit economics or a fragile balance sheet, its score is mathematically crushed to **zero**.
 2. **Multiplicative Moat Compounding:** When an elite company clears all four hurdles, its score is computed geometrically:
