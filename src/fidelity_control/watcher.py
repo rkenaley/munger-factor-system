@@ -8,13 +8,13 @@ into the Munger Factor Engine in real-time.
 
 from __future__ import annotations
 
+import copy
 import logging
-import os
 import shutil
 import time
 from datetime import datetime
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("fidelity-watcher")
@@ -30,6 +30,7 @@ WATCH_DIRS: List[Path] = [
 
 _WATCHER_THREAD: Optional[Thread] = None
 _WATCHER_RUNNING = False
+WATCHER_LOCK = Lock()
 
 WATCHER_STATE: Dict[str, Any] = {
     "status": "IDLE",
@@ -45,6 +46,17 @@ WATCHER_STATE: Dict[str, Any] = {
 }
 
 
+def get_watcher_state_snapshot(public: bool = True) -> Dict[str, Any]:
+    """Return a thread-safe copy of WATCHER_STATE (redacting local absolute paths for HTTP)."""
+    with WATCHER_LOCK:
+        snap = copy.deepcopy(WATCHER_STATE)
+    if public:
+        snap["watch_dirs_count"] = len(snap.get("watch_dirs", []))
+        snap.pop("watch_dirs", None)
+        snap.pop("last_detected_path", None)
+    return snap
+
+
 def is_valid_fidelity_csv(path: Path) -> bool:
     """Verifies that a CSV file has standard Fidelity export headers."""
     try:
@@ -56,15 +68,23 @@ def is_valid_fidelity_csv(path: Path) -> bool:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             sample = f.read(4096)
         sample_low = sample.lower()
-        markers = ["account number", "symbol", "current price", "last price", "quantity", "cost basis", "fidelity"]
-        return any(m in sample_low for m in markers)
+        has_symbol = "symbol" in sample_low
+        secondary_markers = (
+            "account number",
+            "account name",
+            "current value",
+            "current price",
+            "last price",
+            "quantity",
+            "cost basis",
+        )
+        return has_symbol and sum(1 for m in secondary_markers if m in sample_low) >= 2
     except Exception:
         return False
 
 
 def process_fidelity_csv_file(csv_path: Path) -> Optional[Dict[str, Any]]:
     """Ingests a detected Fidelity CSV file and triggers reconciliation."""
-    global WATCHER_STATE
     try:
         with open(csv_path, "r", encoding="utf-8", errors="replace") as f:
             csv_text = f.read()
@@ -85,30 +105,42 @@ def process_fidelity_csv_file(csv_path: Path) -> Optional[Dict[str, Any]]:
 
         # Trigger Munger reconciliation
         from .munger_api import reconcile_fidelity_api
+
         recon_result = reconcile_fidelity_api(csv_text)
 
-        lots_count = len(recon_result.get("lots", []))
+        lots = recon_result.get("lots", [])
+        lots_count = len(lots)
         summary = recon_result.get("summary", {})
+        unique_accounts = {str(l.get("account", "")).strip() for l in lots if l.get("account")}
+        detected_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        mtime = csv_path.stat().st_mtime
 
-        WATCHER_STATE.update({
-            "status": "ACTIVE_WATCHING",
-            "active": True,
-            "last_detected_file": csv_path.name,
-            "last_detected_path": str(csv_path),
-            "last_detected_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "last_processed_mtime": csv_path.stat().st_mtime,
-            "lots_reconciled": lots_count,
-            "total_value": summary.get("total_value", 0.0),
-            "message": f"Successfully ingested {csv_path.name}: {lots_count} tax lots reconciled.",
-            "recon_result": recon_result,
-        })
+        with WATCHER_LOCK:
+            WATCHER_STATE.update(
+                {
+                    "status": "ACTIVE_WATCHING",
+                    "active": True,
+                    "last_detected_file": csv_path.name,
+                    "last_detected_path": str(csv_path),
+                    "last_detected_time": detected_time,
+                    "last_processed_mtime": mtime,
+                    "lots_reconciled": lots_count,
+                    "total_accounts": len(unique_accounts),
+                    "total_value": summary.get("total_value", 0.0),
+                    "message": f"Successfully ingested {csv_path.name}: {lots_count} tax lots reconciled.",
+                    "recon_result": recon_result,
+                }
+            )
 
-        print(f"\n[FIDELITY WATCHER] Automatically reconciled {csv_path.name} ({lots_count} tax lots) at {WATCHER_STATE['last_detected_time']}.")
+        print(
+            f"\n[FIDELITY WATCHER] Automatically reconciled {csv_path.name} ({lots_count} tax lots) at {detected_time}."
+        )
         return recon_result
 
     except Exception as e:
         logger.error("Error processing Fidelity CSV %s: %s", csv_path, e)
-        WATCHER_STATE["message"] = f"Error processing {csv_path.name}: {e}"
+        with WATCHER_LOCK:
+            WATCHER_STATE["message"] = f"Error processing {csv_path.name}: {e}"
         return None
 
 
@@ -120,7 +152,11 @@ def find_latest_fidelity_file() -> Optional[Path]:
             continue
         try:
             for p in d.iterdir():
-                if p.is_file() and p.name.lower().startswith("portfolio_positions") and p.suffix.lower() == ".csv":
+                if (
+                    p.is_file()
+                    and p.name.lower().startswith("portfolio_positions")
+                    and p.suffix.lower() == ".csv"
+                ):
                     if is_valid_fidelity_csv(p):
                         candidates.append(p)
         except Exception:
@@ -129,26 +165,34 @@ def find_latest_fidelity_file() -> Optional[Path]:
     if not candidates:
         return None
 
-    # Return newest by modification time
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return candidates[0]
 
 
 def check_and_ingest_once() -> Optional[Dict[str, Any]]:
-    """One-shot check for new Fidelity CSV files."""
+    """One-shot thread-safe check for new Fidelity CSV files."""
     latest = find_latest_fidelity_file()
     if not latest:
         return None
 
     mtime = latest.stat().st_mtime
-    if mtime > WATCHER_STATE["last_processed_mtime"]:
-        return process_fidelity_csv_file(latest)
-    return None
+    with WATCHER_LOCK:
+        last_mtime = float(WATCHER_STATE.get("last_processed_mtime", 0.0))
+        if mtime <= last_mtime:
+            return None
+        # Claim this mtime up front to prevent concurrent duplicate ingestion
+        WATCHER_STATE["last_processed_mtime"] = mtime
+
+    res = process_fidelity_csv_file(latest)
+    if res is None:
+        with WATCHER_LOCK:
+            if WATCHER_STATE.get("last_processed_mtime") == mtime:
+                WATCHER_STATE["last_processed_mtime"] = last_mtime
+    return res
 
 
 def _watcher_loop(poll_interval: float = 2.0) -> None:
     """Background polling loop for the watcher thread."""
-    global _WATCHER_RUNNING
     logger.info("Fidelity File-Watcher Daemon loop started (poll interval=%.1fs)", poll_interval)
     while _WATCHER_RUNNING:
         try:
@@ -160,27 +204,33 @@ def _watcher_loop(poll_interval: float = 2.0) -> None:
 
 def start_fidelity_watcher(poll_interval: float = 2.0) -> None:
     """Spawns the background watcher daemon thread if not already running."""
-    global _WATCHER_THREAD, _WATCHER_RUNNING, WATCHER_STATE
+    global _WATCHER_THREAD, _WATCHER_RUNNING
     if _WATCHER_RUNNING and _WATCHER_THREAD and _WATCHER_THREAD.is_alive():
         return
 
     _WATCHER_RUNNING = True
-    WATCHER_STATE["active"] = True
-    WATCHER_STATE["status"] = "ACTIVE_WATCHING"
-    WATCHER_STATE["message"] = f"Watching {len(WATCHER_STATE['watch_dirs'])} directories for Fidelity exports..."
+    with WATCHER_LOCK:
+        WATCHER_STATE["active"] = True
+        WATCHER_STATE["status"] = "ACTIVE_WATCHING"
+        WATCHER_STATE["message"] = f"Watching {len(WATCHER_STATE['watch_dirs'])} directories for Fidelity exports..."
 
-    # Check for existing latest file immediately
     check_and_ingest_once()
 
-    _WATCHER_THREAD = Thread(target=_watcher_loop, args=(poll_interval,), daemon=True, name="FidelityWatcherDaemon")
+    _WATCHER_THREAD = Thread(
+        target=_watcher_loop,
+        args=(poll_interval,),
+        daemon=True,
+        name="FidelityWatcherDaemon",
+    )
     _WATCHER_THREAD.start()
-    print(f"[FIDELITY WATCHER] Automatic Local File-Watcher Daemon active. Monitoring Downloads folder...")
+    print("[FIDELITY WATCHER] Automatic Local File-Watcher Daemon active. Monitoring Downloads folder...")
 
 
 def stop_fidelity_watcher() -> None:
     """Stops the watcher daemon."""
-    global _WATCHER_RUNNING, WATCHER_STATE
+    global _WATCHER_RUNNING
     _WATCHER_RUNNING = False
-    WATCHER_STATE["active"] = False
-    WATCHER_STATE["status"] = "STOPPED"
-    WATCHER_STATE["message"] = "Watcher stopped."
+    with WATCHER_LOCK:
+        WATCHER_STATE["active"] = False
+        WATCHER_STATE["status"] = "STOPPED"
+        WATCHER_STATE["message"] = "Watcher stopped."

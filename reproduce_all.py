@@ -73,13 +73,12 @@ def step_2_sanitize_universe_json_if_present(base_dir: Path) -> None:
 
 
 def step_3_run_unit_and_causality_tests(base_dir: Path) -> None:
-    print_banner("STEP 3: RUNNING CAUSALITY, CYCLICAL-TRAP & SPEED UNIT TESTS")
-    test_script = base_dir / "test_causality_and_performance.py"
-    ret = subprocess.run([sys.executable, str(test_script)], cwd=str(base_dir))
+    print_banner("STEP 3: RUNNING FULL PYTEST SUITE (CAUSALITY, IBKR BOT, SECURITY & CONTROL CENTER)")
+    ret = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=str(base_dir))
     if ret.returncode != 0:
-        print("  [ERROR] Unit test suite failed!")
+        print("  [ERROR] Pytest suite failed!")
         sys.exit(ret.returncode)
-    print("  [PASS] All 4 unit test suites (Causality, Value Trap Filter, O(1) BSM, Slippage) passed.")
+    print("  [PASS] Full pytest suite passed.")
 
 
 def step_4_run_backtests_and_scanners(base_dir: Path) -> None:
@@ -118,7 +117,7 @@ def step_5_patch_and_compile_whitepaper(base_dir: Path) -> None:
         tex_path.write_text(tex_patched, encoding="utf-8")
         print(f"  [PATCHED] Cleaned Markdown '**' tags in {tex_path}")
 
-    tectonic_bin = which("tectonic") or which("tectonic.exe") or r"tectonic"
+    tectonic_bin = which("tectonic") or which("tectonic.exe") or str(Path.home() / ".local" / "bin" / "tectonic.exe")
     if tectonic_bin and Path(tectonic_bin).exists():
         ret = subprocess.run([str(tectonic_bin), str(tex_path)], cwd=str(base_dir), capture_output=True, text=True)
         if ret.returncode == 0:

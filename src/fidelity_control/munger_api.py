@@ -15,15 +15,17 @@ Provides high-performance, vectorized backend endpoints for:
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import math
-import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -34,6 +36,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from munger_engine import (
+    bsm_call,
+    bsm_put,
     build_csp_jade_lizard_blueprint,
     check_data_freshness,
     classify_candidate_audit_status,
@@ -46,29 +50,56 @@ from munger_engine import (
     fetch_schedule_13d_catalysts,
     fetch_vol_regime_snapshot,
     fetch_yahoo_v8_chart,
+    implied_vol_with_skew,
     load_coi_excluded_tickers,
     load_or_generate_dataset,
     parse_fidelity_positions_csv,
     refresh_live_intraday_prices,
     sanitize_universe_fundamentals,
-    bsm_call,
-    implied_vol_with_skew,
 )
+from .config import load_config
 from .fidelity_connector import (
     generate_fidelity_deeplink,
     generate_fidelity_research_link,
     parse_fidelity_positions_csv as parse_fidelity_accounts_summary,
 )
 
-def bsm_put(S: float, K: float, T: float, r: float, sigma: float, q: float = 0.01) -> Dict[str, float]:
-    """Closed-form European Put price and delta via BSM Put-Call Parity."""
-    call_res = bsm_call(S, K, T, r, sigma, q)
-    df_q = math.exp(-q * T)
-    put_price = max(0.0, call_res["price"] - S * df_q + K * math.exp(-r * T))
-    return {
-        "price": put_price,
-        "delta": call_res["delta"] - df_q,
-    }
+NY_TZ = ZoneInfo("America/New_York")
+
+
+def _round_occ_strike(raw_strike: float) -> float:
+    """Round strike to realistic OCC equity option increments ($1 / $2.50 / $5)."""
+    if raw_strike >= 200.0:
+        step = 5.0
+    elif raw_strike >= 50.0:
+        step = 2.5
+    elif raw_strike >= 25.0:
+        step = 1.0
+    else:
+        step = 0.5
+    return round(round(raw_strike / step) * step, 2)
+
+
+def _csv_safe(val: Any) -> str:
+    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) on string cells."""
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def _get_stcg_ltcg_differential() -> float:
+    """Compute exact federal ordinary vs. LTCG differential from active config (NIIT applies to both)."""
+    try:
+        cfg = load_config()
+        rates = cfg.get("investor_profile", {}).get("marginal_tax_rates", {})
+        fed_ord = float(rates.get("federal_ordinary", 0.35))
+        fed_ltcg = float(rates.get("federal_ltcg", 0.20))
+        st_ord = float(rates.get("state_ordinary", 0.0307))
+        st_ltcg = float(rates.get("state_ltcg", 0.0307))
+        return max(0.0, (fed_ord - fed_ltcg) + (st_ord - st_ltcg))
+    except Exception:
+        return 0.15
 
 # Global In-Memory Caches for instantaneous UI responsiveness
 _DATASET_CACHE: Dict[str, Any] = {}
@@ -130,35 +161,34 @@ def get_munger_status_api() -> Dict[str, Any]:
     close_df = ds["close_df"]
     is_stale, lag_hours, latest_dt = check_data_freshness(close_df)
 
-    # Determine market clock status
-    now_utc = datetime.now(timezone.utc)
-    # Eastern approx UTC-4
-    nyse_hour = (now_utc.hour - 4) % 24
-    weekday = now_utc.weekday()  # 0=Mon, 4=Fri, 5=Sat, 6=Sun
+    # Determine market clock status using true US/Eastern (handles EST/EDT and weekday boundaries)
+    now_et = datetime.now(NY_TZ)
+    weekday = now_et.weekday()  # 0=Mon .. 5=Sat, 6=Sun
+    hm = now_et.hour * 60 + now_et.minute
 
-    if weekday in [5, 6]:
+    if weekday in (5, 6):
         session_state = "WEEKEND_CLOSED"
         session_desc = "Market closed for the weekend."
-    elif 9 <= nyse_hour < 16:
+    elif (9 * 60 + 30) <= hm < (16 * 60):
         session_state = "REGULAR_MARKET_OPEN"
-        session_desc = "Regular trading session active (9:30 AM - 4:00 PM EST)."
-    elif 16 <= nyse_hour < 20:
+        session_desc = "Regular trading session active (9:30 AM - 4:00 PM ET)."
+    elif (16 * 60) <= hm < (20 * 60):
         session_state = "POST_MARKET"
-        session_desc = "Post-market session active (4:00 PM - 8:00 PM EST)."
+        session_desc = "Post-market session active (4:00 PM - 8:00 PM ET)."
     else:
         session_state = "PRE_MARKET_CLOSED"
-        session_desc = "Market closed until 9:30 AM EST."
+        session_desc = "Market closed until 9:30 AM ET."
 
     return {
         "status": "ONLINE",
         "is_stale": bool(is_stale),
         "lag_hours": round(float(lag_hours), 1),
         "latest_bar_date": latest_dt.strftime("%Y-%m-%d"),
-        "latest_bar_time": latest_dt.strftime("%Y-%m-%d %H:%M EST"),
+        "latest_bar_time": latest_dt.strftime("%Y-%m-%d Close (ET)"),
         "total_constituents": len(close_df.columns),
         "session_state": session_state,
         "session_desc": session_desc,
-        "server_time_iso": datetime.now().isoformat(),
+        "server_time_iso": now_et.isoformat(),
     }
 
 
@@ -470,7 +500,7 @@ def run_munger_scan_api(params: Optional[Dict[str, Any]] = None) -> Dict[str, An
             passes_sliders = False
         if roic < min_roic:
             passes_sliders = False
-        if pe > max_pe:
+        if pe <= 0 or pe > max_pe:
             passes_sliders = False
         # Solvency hurdle: Net Debt / EBITDA (if slider <= 15.0) or legacy D/E
         if max_de <= 15.0:
@@ -487,8 +517,8 @@ def run_munger_scan_api(params: Optional[Dict[str, Any]] = None) -> Dict[str, An
         if min_insider_buys > 0.0 and float(insider_info.get("buys_usd", 0.0)) < min_insider_buys:
             passes_sliders = False
 
-        # Status assignment via shared engine classifier
-        is_strike_zone = (clean_m >= min_munger and (passed_all_med or not enforce_conjunctive) and passes_sliders)
+        # Status assignment via shared engine classifier (uses conviction_m for parity with reconciler)
+        is_strike_zone = (conviction_m >= min_munger and (passed_all_med or not enforce_conjunctive) and passes_sliders)
         fallback_lbl = "Watchlist (High Moat)" if (clean_m >= 1.0 or passes_sliders) else "Neutral / Low Hurdle"
         audit_status, is_trap = classify_candidate_audit_status(
             raw_m=raw_m,
@@ -639,12 +669,25 @@ def reconcile_fidelity_api(csv_text: Optional[str] = None) -> Dict[str, Any]:
     conviction_scores = {c["ticker"]: c["conviction_m"] for c in _LAST_SCAN_CACHE.get("candidates", [])}
     immunized_flags = {c["ticker"]: c["all_med"] for c in _LAST_SCAN_CACHE.get("candidates", [])}
 
+    coi_excluded = load_coi_excluded_tickers(ROOT_DIR / "data")
+
     csv_path = None
     temp_file = None
     if csv_text and csv_text.strip():
-        temp_file = ROOT_DIR / "data" / "_temp_uploaded_portfolio.csv"
-        with open(temp_file, "w", encoding="utf-8") as f:
-            f.write(csv_text)
+        # Unique temp file per request -> thread-safe under ThreadedTCPServer!
+        tf = tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".csv",
+            prefix="_upload_portfolio_",
+            dir=str(ROOT_DIR / "data"),
+            delete=False,
+            encoding="utf-8",
+        )
+        try:
+            tf.write(csv_text)
+        finally:
+            tf.close()
+        temp_file = Path(tf.name)
         csv_path = temp_file
 
     cash_balance = 0.0
@@ -655,19 +698,27 @@ def reconcile_fidelity_api(csv_text: Optional[str] = None) -> Dict[str, Any]:
             eval_date=dt_last,
             munger_scores=conviction_scores,
             immunized_flags=immunized_flags,
+            coi_excluded=coi_excluded,
         )
         try:
-            target_for_cash = csv_path if csv_path is not None else (ROOT_DIR / "data" / "Portfolio_Positions_Sample.csv")
-            if csv_path is None:
-                cands = [
-                    p for p in (list(ROOT_DIR.glob("Portfolio_Positions*.csv")) + list((ROOT_DIR / "data").glob("Portfolio_Positions*.csv")))
-                    if "sample" not in p.name.lower() and "latest" not in p.name.lower() and not p.name.startswith("_")
-                ]
-                if cands:
-                    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                    target_for_cash = cands[0]
+            # Resolve the EXACT SAME CSV file used by parse_fidelity_positions_csv (prefer latest.csv)
+            target_for_cash = csv_path
+            if target_for_cash is None:
+                latest_csv = ROOT_DIR / "data" / "Portfolio_Positions_latest.csv"
+                if latest_csv.exists():
+                    target_for_cash = latest_csv
+                else:
+                    cands = [
+                        p for p in (list(ROOT_DIR.glob("Portfolio_Positions*.csv")) + list((ROOT_DIR / "data").glob("Portfolio_Positions*.csv")))
+                        if "sample" not in p.name.lower() and not p.name.startswith("_")
+                    ]
+                    if cands:
+                        cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                        target_for_cash = cands[0]
+                    else:
+                        target_for_cash = ROOT_DIR / "data" / "Portfolio_Positions_Sample.csv"
             if target_for_cash and Path(target_for_cash).exists():
-                acc_summary = parse_fidelity_accounts_summary(target_for_cash)
+                acc_summary = parse_fidelity_accounts_summary(Path(target_for_cash))
                 cash_balance = sum(float(a.get("cash_usd", 0.0)) for a in acc_summary.get("accounts", {}).values())
         except Exception:
             pass
@@ -686,11 +737,14 @@ def reconcile_fidelity_api(csv_text: Optional[str] = None) -> Dict[str, Any]:
             "summary": {},
         }
 
-    # Clean NaN / Infs
-    fidelity_df = fidelity_df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    # Clean numeric NaN/Infs while preserving None for unknown Days_Held / Days_to_LTCG
+    for col in ("Shares", "Cost_Basis", "Live_Price", "Live_Value", "Unrealized_Gain", "Gain_Pct", "Munger_Score"):
+        if col in fidelity_df.columns:
+            fidelity_df[col] = pd.to_numeric(fidelity_df[col], errors="coerce").replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
     lots = []
     potential_tax_savings = 0.0
+    tax_diff = _get_stcg_ltcg_differential()
 
     for idx, row in fidelity_df.iterrows():
         acc_label = str(row.get("Account", "Default")).strip()
@@ -702,22 +756,24 @@ def reconcile_fidelity_api(csv_text: Optional[str] = None) -> Dict[str, Any]:
         live_val = float(row.get("Live_Value", 0.0))
         gain = float(row.get("Unrealized_Gain", 0.0))
         gain_pct = round((gain / cost_basis * 100.0), 2) if cost_basis > 0 else 0.0
-        days_held = int(row.get("Days_Held", 0))
-        ltcg_status = str(row.get("LTCG_Status", "STCG"))
+        raw_days = row.get("Days_Held")
+        days_held = int(raw_days) if (raw_days is not None and pd.notna(raw_days)) else None
+        raw_d2l = row.get("Days_to_LTCG")
+        days_to_ltcg = int(raw_d2l) if (raw_d2l is not None and pd.notna(raw_d2l)) else None
+        ltcg_status = str(row.get("LTCG_Status", "UNKNOWN"))
         action = str(row.get("Action", "HOLD"))
         rationale = str(row.get("Rationale", ""))
 
-        days_to_ltcg = 0 if ltcg_status == "TAX-EXEMPT" else max(0, 365 - days_held)
-        # Tax drag savings estimation: ordinary income (approx 37-40.8%) vs LTCG (20%) = ~17-20.8% savings
+        # Exact federal/state STCG-vs-LTCG differential (NIIT 3.8% applies to BOTH STCG & LTCG!)
         est_tax_savings = 0.0
         if "HOLD FOR TAX DEFERRAL" in action and gain > 0:
-            est_tax_savings = round(gain * 0.208, 2)
+            est_tax_savings = round(gain * tax_diff, 2)
             potential_tax_savings += est_tax_savings
 
-        # Buy-Hold-Sell Moat status
-        if "HOLD FOR TAX DEFERRAL" in action or (days_held < 365 and ltcg_status != "TAX-EXEMPT"):
+        # Accurate Buy-Hold-Sell Moat status (don't mislabel STRONG HOLD or TLH SELL as LTCG_SHIELD_ACTIVE!)
+        if "HOLD FOR TAX DEFERRAL" in action or "VERIFY TAX LOTS" in action:
             moat_status = "LTCG_SHIELD_ACTIVE"
-        elif "STRONG HOLD" in action or "COMPOUND" in action or action.startswith("HOLD ("):
+        elif "STRONG HOLD" in action or "COMPOUND" in action or action.startswith("HOLD"):
             moat_status = "MOAT_INTACT_RECOMPOUND"
         else:
             moat_status = "DYNAMIC_MOAT_EXIT"
@@ -775,16 +831,25 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
     80/20 Options Call Overlay tickets, and direct Fidelity links.
     """
     selected_buys = params.get("selected_buys", [])
-    selected_sells = params.get("selected_sells", [])
     available_cash = float(params.get("available_cash", 100000.0))
     total_portfolio_value = float(params.get("total_portfolio_value", 500000.0))
     max_alloc_pct = float(params.get("max_alloc_pct", 15.0)) / 100.0
     cash_buffer_pct = float(params.get("cash_buffer_pct", 5.0)) / 100.0
     overlay_8020 = bool(params.get("overlay_8020", False))
 
+    # Hard COI filter on all buy/options order generation
+    coi_excluded = load_coi_excluded_tickers(ROOT_DIR / "data")
+    filtered_buys = [
+        str(t).upper().strip()
+        for t in selected_buys
+        if str(t).upper().strip() and str(t).upper().strip() not in coi_excluded
+    ]
+
     ds = _get_dataset()
     close_df = ds["close_df"]
     dt_last = close_df.index[-1]
+    vol_reg = _get_cached_vol_regime()
+    live_r = max(0.01, float(vol_reg.get("tbill_yield_pct") or 4.2) / 100.0)
 
     target_pos_size = total_portfolio_value * max_alloc_pct
     cash_reserve = total_portfolio_value * cash_buffer_pct
@@ -794,22 +859,28 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
     total_buy_val = 0.0
     total_sell_val = 0.0
 
-    # 1. Generate SELL Orders
+    # 1. Generate SELL Orders (consistent integer share count between proceeds and ticket!)
     lots_to_sell = params.get("lots_to_sell", [])
     for lot in lots_to_sell:
-        sym = lot.get("symbol", "").upper().strip()
-        shares = float(lot.get("shares", 0.0))
+        sym = str(lot.get("symbol", "")).upper().strip()
+        raw_shares = float(lot.get("shares", 0.0))
+        sell_shares = int(math.floor(raw_shares))
+        if not sym or sell_shares < 1:
+            continue
         spot = float(lot.get("live_price", close_df.loc[dt_last, sym] if sym in close_df else 100.0))
-        est_val = round(shares * spot, 2)
+        if spot <= 0.0:
+            continue
+        est_val = round(sell_shares * spot, 2)
         total_sell_val += est_val
 
-        order_str = f"SELL {sym} {int(shares)} SHARES MOC DAY"
+        order_str = f"SELL {sym} {sell_shares} SHARES MOC DAY"
         orders.append({
             "symbol": sym,
+            "account": str(lot.get("account", "Default")),
             "action": "SELL",
             "order_type": "MOC",
-            "shares": int(shares),
-            "limit_price": spot,
+            "shares": sell_shares,
+            "limit_price": round(spot, 2),
             "est_value": est_val,
             "rationale": lot.get("rationale", "Munger factor decay / tax-loss harvest."),
             "fidelity_order_string": order_str,
@@ -819,17 +890,15 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
     effective_cash_for_buys = deployable_cash + total_sell_val
 
     # 2. Generate BUY Orders
-    if selected_buys:
-        dollars_per_buy = min(target_pos_size, effective_cash_for_buys / len(selected_buys)) if effective_cash_for_buys > 0 else 0.0
+    if filtered_buys and effective_cash_for_buys > 0.0:
+        dollars_per_buy = min(target_pos_size, effective_cash_for_buys / len(filtered_buys))
 
-        for t in selected_buys:
-            sym = t.upper().strip()
+        for sym in filtered_buys:
             spot = float(close_df.loc[dt_last, sym]) if sym in close_df else 100.0
-            if spot <= 0:
+            if spot <= 0.0:
                 continue
 
             if overlay_8020:
-                # 80/20 Asymmetric Overlay: 80% Physical Equity + 20% Bull Call Spread (95C / 110C)
                 equity_dollars = dollars_per_buy * 0.80
                 options_dollars = dollars_per_buy * 0.20
 
@@ -843,44 +912,51 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
                         "action": "BUY",
                         "order_type": "MOC",
                         "shares": shares,
-                        "limit_price": spot,
+                        "limit_price": round(spot, 2),
                         "est_value": eq_val,
                         "rationale": f"80% Core Physical Equity (Munger compounder, {max_alloc_pct*80:.1f}% cap).",
                         "fidelity_order_string": eq_order_str,
                         "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
                     })
 
-                # Options Spread: 95C / 110C (1-Year DTE)
-                k95 = round(spot * 0.95, 1)
-                k110 = round(spot * 1.10, 1)
-                iv = 0.28
-                r = 0.045
-                c95 = bsm_call(spot, k95, 1.0, r, iv)["price"]
-                c110 = bsm_call(spot, k110, 1.0, r, iv)["price"]
-                debit_sh = max(1.0, round(c95 - c110, 2))
+                # Options Spread: valid OCC strikes, per-ticker VRP IV & live r, NEVER force 1 contract with $0 budget!
+                k95 = _round_occ_strike(spot * 0.95)
+                k110 = _round_occ_strike(spot * 1.10)
+                if k110 <= k95:
+                    k110 = round(k95 + 1.0, 2)
+                spread_width = k110 - k95
+                iv_info = compute_ivr_from_prices(close_df[sym]) if sym in close_df else {}
+                base_iv = max(0.14, float(iv_info.get("iv_proxy_pct") or 28.0) / 100.0)
+                c95 = bsm_call(spot, k95, 1.0, live_r, implied_vol_with_skew(0.65, 1.0, base_iv))["price"]
+                c110 = bsm_call(spot, k110, 1.0, live_r, implied_vol_with_skew(0.40, 1.0, base_iv))["price"]
+                debit_sh = round(max(0.05, min(spread_width - 0.05, c95 - c110)), 2)
                 contract_cost = debit_sh * 100.0
-                contracts = max(1, int(math.floor(options_dollars / contract_cost)))
-                spread_val = round(contracts * contract_cost, 2)
-                total_buy_val += spread_val
-
-                spread_ticket = f"BUY VERTICAL CALL SPREAD {sym} x{contracts}: BUY {k95:.1f} CALL / SELL {k110:.1f} CALL EXP 1Y (NET DEBIT ${debit_sh:.2f})"
-                orders.append({
-                    "symbol": sym,
-                    "action": "BUY (CALL SPREAD)",
-                    "order_type": "NET DEBIT",
-                    "shares": contracts,
-                    "limit_price": debit_sh,
-                    "est_value": spread_val,
-                    "rationale": f"20% Asymmetric Options Overlay (95C/110C Bull Spread: Max Loss ${spread_val:,.0f}, Max ROC +133.6%).",
-                    "fidelity_order_string": spread_ticket,
-                    "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
-                    "is_options_spread": True,
-                    "k95": k95,
-                    "k110": k110,
-                    "max_roc": 133.6
-                })
+                contracts = int(math.floor(options_dollars / contract_cost)) if contract_cost > 0 else 0
+                if contracts >= 1:
+                    spread_val = round(contracts * contract_cost, 2)
+                    total_buy_val += spread_val
+                    max_profit_sh = max(0.0, spread_width - debit_sh)
+                    max_roc_pct = round((max_profit_sh / debit_sh) * 100.0, 1) if debit_sh > 0 else 0.0
+                    spread_ticket = (
+                        f"BUY VERTICAL CALL SPREAD {sym} x{contracts}: "
+                        f"BUY {k95:g} CALL / SELL {k110:g} CALL EXP 1Y (NET DEBIT ${debit_sh:.2f})"
+                    )
+                    orders.append({
+                        "symbol": sym,
+                        "action": "BUY (CALL SPREAD)",
+                        "order_type": "NET DEBIT",
+                        "shares": contracts,
+                        "limit_price": debit_sh,
+                        "est_value": spread_val,
+                        "rationale": f"20% Asymmetric Options Overlay ({k95:g}C/{k110:g}C Bull Spread: Max Loss ${spread_val:,.0f}, Max ROC +{max_roc_pct:.1f}%).",
+                        "fidelity_order_string": spread_ticket,
+                        "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
+                        "is_options_spread": True,
+                        "k95": k95,
+                        "k110": k110,
+                        "max_roc": max_roc_pct,
+                    })
             else:
-                # 100% Outright Equity
                 shares = int(math.floor(dollars_per_buy / spot))
                 if shares <= 0:
                     continue
@@ -894,17 +970,28 @@ def generate_fidelity_orders_api(params: Dict[str, Any]) -> Dict[str, Any]:
                     "action": "BUY",
                     "order_type": "MOC",
                     "shares": shares,
-                    "limit_price": spot,
+                    "limit_price": round(spot, 2),
                     "est_value": trade_val,
                     "rationale": f"Munger Strike Zone entry (Target {max_alloc_pct*100:.0f}% cap).",
                     "fidelity_order_string": order_str,
                     "fidelity_deeplink": generate_fidelity_deeplink(sym, "BUY"),
                 })
 
-    csv_rows = ["Action,Symbol,Quantity,Order_Type,Time_In_Force,Limit_Price,Estimated_Value,Rationale"]
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(["Action", "Symbol", "Quantity", "Order_Type", "Time_In_Force", "Limit_Price", "Estimated_Value", "Rationale"])
     for o in orders:
-        csv_rows.append(f"{o['action']},{o['symbol']},{o['shares']},{o['order_type']},DAY,{o['limit_price']},{o['est_value']},\"{o['rationale']}\"")
-    orders_csv = "\n".join(csv_rows)
+        writer.writerow([
+            _csv_safe(o["action"]),
+            _csv_safe(o["symbol"]),
+            o["shares"],
+            _csv_safe(o["order_type"]),
+            "DAY",
+            f"{float(o['limit_price']):.2f}",
+            f"{float(o['est_value']):.2f}",
+            _csv_safe(o["rationale"]),
+        ])
+    orders_csv = csv_buf.getvalue().strip()
 
     return {
         "status": "SUCCESS",
@@ -1141,23 +1228,26 @@ def get_options_collars_api(holdings: Optional[List[Dict[str, Any]]] = None) -> 
     r = max(0.01, float(vol_reg.get("tbill_yield_pct") or 4.2) / 100.0)
     collars = []
     for h in target_holdings:
-        sym = h.get("symbol", "").upper().strip()
-        shares = int(h.get("shares", 100))
-        contracts = max(1, shares // 100)
+        sym = str(h.get("symbol", "")).upper().strip()
+        shares = int(math.floor(float(h.get("shares", 0))))
+        # NEVER generate a naked short call for positions < 100 shares!
+        contracts = shares // 100
+        if not sym or contracts < 1:
+            continue
 
         spot = float(close_df.loc[dt_last, sym]) if sym in close_df else 150.0
         T = 0.75  # 270 DTE (~9 months)
         iv_info = compute_ivr_from_prices(close_df[sym]) if sym in close_df else {}
         base_sigma = max(0.14, float(iv_info.get("iv_proxy_pct") or 35.0) / 100.0)
 
-        # 10% OTM protective put
-        put_strike = round(spot * 0.90, 1)
-        put_sigma = implied_vol_with_skew(delta=0.35, T=T, base_sigma=base_sigma)
+        # 10% OTM protective put: pass CALL-equivalent delta (1 - 0.35 = 0.65) so equity put skew ADDS IV!
+        put_strike = _round_occ_strike(spot * 0.90)
+        put_sigma = implied_vol_with_skew(delta=0.65, T=T, base_sigma=base_sigma)
         put_metrics = bsm_put(S=spot, K=put_strike, T=T, r=r, sigma=put_sigma)
         put_price = put_metrics["price"]
 
         # 15% OTM covered call
-        call_strike = round(spot * 1.15, 1)
+        call_strike = _round_occ_strike(spot * 1.15)
         call_sigma = implied_vol_with_skew(delta=0.30, T=T, base_sigma=base_sigma)
         call_metrics = bsm_call(S=spot, K=call_strike, T=T, r=r, sigma=call_sigma)
         call_price = call_metrics["price"]

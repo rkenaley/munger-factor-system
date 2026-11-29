@@ -33,7 +33,7 @@ class TaxProfile(BaseModel):
 
     fed_stcg_rate: float = Field(default=0.388, ge=0.0, le=0.60)  # 35% Fed + 3.8% NIIT
     fed_ltcg_rate: float = Field(default=0.238, ge=0.0, le=0.50)  # 20% Fed + 3.8% NIIT
-    state_tax_rate: float = Field(default=0.060, ge=0.0, le=0.15)  # Configurable state marginal rate
+    state_tax_rate: float = Field(default=0.0307, ge=0.0, le=0.15)  # Default PA 3.07% flat (aligned with config.json)
 
     @property
     def combined_stcg_rate(self) -> float:
@@ -150,7 +150,7 @@ class XSPOverlayConfig(BaseModel):
     max_total_options_risk_pct: float = 0.10  # 10% NAV max total open spread risk
     max_concurrent_spreads: int = 2
     min_entry_stagger_days: int = 5
-    collateral_haircut_pct: float = 0.05  # Conservative 5% IBKR SGOV/T-Bill haircut
+    collateral_haircut_pct: float = 0.25  # Reg-T equity ETF maintenance haircut (SGOV/USFR); Cash Roth uses settled cash only
     circuit_breaker_30d_dd: float = -0.05  # Halt new entries on -5% rolling 30d DD
 
 
@@ -225,9 +225,20 @@ class BotConfig(BaseModel):
         assert self.db_path is not None
         return self.resolve_path(self.db_path)
 
+    def resolve_coi_path(self) -> Path:
+        """Prefer gitignored data/coi_exclusions.local.json when using default COI path."""
+        default_rel = Path("data/coi_exclusions.json")
+        if self.risk.coi_exclusions_path == default_rel:
+            local_p = self.resolve_path(Path("data/coi_exclusions.local.json"))
+            if local_p.exists():
+                return local_p
+        return self.resolve_path(self.risk.coi_exclusions_path)
+
     @property
     def paper_soak_db_path(self) -> Path:
         """Dedicated paper ledger path consulted when validating LIVE paper-soak gate."""
+        if self.mode == ExecutionMode.PAPER and self.db_path is not None:
+            return self.resolve_path(self.db_path)
         return self.resolve_path(Path("output/ibkr_bot_paper.sqlite3"))
 
     def validate_mode_account_safety(self) -> List[str]:
@@ -283,7 +294,7 @@ def build_default_config(
     taxable_account_id: str = "DU_TAXABLE_SIM",
     roth_nav_usd: float = 25_000.0,
     taxable_nav_usd: float = 75_000.0,
-    state_tax_rate: float = 0.060,
+    state_tax_rate: float = 0.0307,
     port: Optional[int] = None,
     confirm_live: bool = False,
     override_paper_soak: bool = False,

@@ -510,7 +510,7 @@ def run_simulation():
     out_dir = Path("data")
     fig_dir = Path("docs/figures")
     fig_dir.mkdir(parents=True, exist_ok=True)
-    art_dir = Path("./docs/figures")
+    art_dir = Path(os.environ.get("MUNGER_ARTIFACT_DIR", "")) if os.environ.get("MUNGER_ARTIFACT_DIR") else None
 
     # Serialize JSON
     save_data = {
@@ -647,11 +647,12 @@ def run_simulation():
     plt.close()
     print(f"Saved Figure 2 to: {fig_path2}")
 
-    # Copy generated figures to artifact folder
-    import shutil
-    shutil.copy(fig_path1, art_dir / "munger_portfolio_growth_all_scenarios.png")
-    shutil.copy(fig_path2, art_dir / "munger_tax_drag_and_breakeven_analysis.png")
-    print(f"Copied figures to artifacts directory: {art_dir}")
+    # Copy generated figures to optional artifact folder if configured
+    if art_dir and art_dir.exists():
+        import shutil
+        shutil.copy(fig_path1, art_dir / "munger_portfolio_growth_all_scenarios.png")
+        shutil.copy(fig_path2, art_dir / "munger_tax_drag_and_breakeven_analysis.png")
+        print(f"Copied figures to artifacts directory: {art_dir}")
 
 if __name__ == "__main__":
     run_simulation()

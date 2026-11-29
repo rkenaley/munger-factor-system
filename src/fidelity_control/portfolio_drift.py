@@ -77,9 +77,13 @@ def evaluate_portfolio_drift(
         cash = acc.get('current_cash_usd', 0.0)
         holdings_val = 0.0
         for ticker, h in acc.get('holdings', {}).items():
-            shares = h.get('shares', 0.0)
-            price = live_prices.get(ticker, h.get('est_value_usd', 0.0) / (shares if shares > 0 else 1.0))
-            val = shares * price
+            shares = float(h.get('shares', 0.0) or 0.0)
+            est_val = float(h.get('est_value_usd', 0.0) or 0.0)
+            if shares > 0.0:
+                price = float(live_prices.get(ticker, est_val / shares))
+                val = shares * price
+            else:
+                val = est_val
             holdings_val += val
         acc_total = cash + holdings_val
         account_totals[acc['id']] = {
@@ -95,13 +99,11 @@ def evaluate_portfolio_drift(
     
     effective_nw = total_net_worth if total_net_worth > 0.0 else 1.0
 
-    # 1. Crypto Drift Check
+    # 1. Crypto Drift Check (strictly actual holdings — NEVER fabricate phantom BTC/ETH!)
     btc_price = live_prices.get("BTC", 65000.0)
     eth_price = live_prices.get("ETH", 3200.0)
-    btc_shares = sum(float(acc.get('holdings', {}).get('BTC', {}).get('shares', 0.0)) for acc in accounts)
-    eth_shares = sum(float(acc.get('holdings', {}).get('ETH', {}).get('shares', 0.0)) for acc in accounts)
-    if btc_shares == 0.0 and eth_shares == 0.0:
-        btc_shares, eth_shares = 0.20, 4.0
+    btc_shares = sum(float(acc.get('holdings', {}).get('BTC', {}).get('shares', 0.0) or 0.0) for acc in accounts)
+    eth_shares = sum(float(acc.get('holdings', {}).get('ETH', {}).get('shares', 0.0) or 0.0) for acc in accounts)
     crypto_val = (btc_shares * btc_price) + (eth_shares * eth_price)
     crypto_pct = (crypto_val / effective_nw) * 100.0
     max_crypto_pct = config['risk_limits'].get('max_crypto_pct', 0.025) * 100.0
@@ -127,10 +129,8 @@ def evaluate_portfolio_drift(
             f"(target {max_crypto_pct:.1f}%). Trim ${surplus:,.0f} into core VTI."
         )
         
-    # 2. Single Stock Concentration (NVDA)
-    nvda_shares = sum(float(acc.get('holdings', {}).get('NVDA', {}).get('shares', 0.0)) for acc in accounts)
-    if nvda_shares == 0.0:
-        nvda_shares = 1600.0
+    # 2. Single Stock Concentration (NVDA — strictly actual holdings, NEVER fabricate 1,600 shares!)
+    nvda_shares = sum(float(acc.get('holdings', {}).get('NVDA', {}).get('shares', 0.0) or 0.0) for acc in accounts)
     nvda_price = live_prices.get("NVDA", 125.0)
     nvda_val = nvda_shares * nvda_price
     nvda_pct = (nvda_val / effective_nw) * 100.0
@@ -147,12 +147,13 @@ def evaluate_portfolio_drift(
     if nvda_pct > max_single_stock_pct:
         alerts.append(f"[CONCENTRATION RISK] NVDA is {nvda_pct:.1f}% of total net worth (limit: {max_single_stock_pct:.1f}%). Implement covered call collar or staggered trims.")
 
-    # 3. Cash Drag Check
+    # 3. Cash Drag Check (uses config cash_opportunistic_buffer rather than hardcoded $75k)
     if 'taxable_brokerage' in account_totals:
         taxable_cash = account_totals['taxable_brokerage']['cash']
     else:
         taxable_cash = sum(data['cash'] for data in account_totals.values() if data.get('tax_type') == 'Taxable')
-    target_cash_buffer = 75000.0
+    buffer_pct = float(config.get('target_asset_allocation', {}).get('cash_opportunistic_buffer', 0.03))
+    target_cash_buffer = effective_nw * buffer_pct
     excess_cash = max(0.0, taxable_cash - target_cash_buffer)
     
     if excess_cash > 25000.0:

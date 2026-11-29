@@ -78,7 +78,8 @@ def proportional_skew_iv(atm_iv: float, S: float, K: float, T: float, r: float, 
 
 def solve_put_strike(S: float, target_abs_delta: float, T: float, r: float, atm_iv: float, q: float = 0.015) -> float:
     """Iterative bisection solving exact strike K whose skewed BSM put |delta| == target_abs_delta."""
-    lo, hi = S * 0.55, S * 1.05
+    # Wide lower bound (0.35*S) prevents clamping 5-delta strikes during extreme VIX=80+ spikes (Mar 2020)
+    lo, hi = S * 0.35, S * 1.05
     for _ in range(32):
         mid = 0.5 * (lo + hi)
         iv_m = proportional_skew_iv(atm_iv, S, mid, T, r, q)
@@ -206,7 +207,8 @@ def simulate_real_vix_xsp_overlay(
             mid_l, _ = bsm_price_and_delta("P", S, p.k_long, Tt, rf, iv_l)
             close_s = apply_realistic_xsp_slippage(mid_s, "BUY", vix, slip_mult)
             close_l = apply_realistic_xsp_slippage(mid_l, "SELL", vix, slip_mult)
-            close_debit = max(0.01, close_s - close_l)
+            width_p = max(0.05, p.k_short - p.k_long)
+            close_debit = max(0.01, min(width_p, close_s - close_l))
             pnl_ps = p.net_credit - close_debit
 
             hit_tp = pnl_ps >= tp_frac * p.net_credit
@@ -274,6 +276,7 @@ def simulate_real_vix_xsp_overlay(
                     if c_qty >= 1:
                         comm = comm_per_leg * 2 * c_qty
                         cash -= comm
+                        ytd_opt_pnl -= comm  # Deduct entry commissions from taxable Section 1256 PnL!
                         total_comm += comm
                         open_pos.append(XSPSpread(
                             entry_dt=dt, expiry_pos=pos + dte_td, k_short=float(k_s), k_long=float(k_l),
@@ -334,17 +337,24 @@ def simulate_taxable_core_tlh(
 
     for i, (dt, px) in enumerate(s.items()):
         p = float(px)
-        # Quarterly $2,500 savings addition (realistic for high-earner household)
+        # Quarterly $2,500 savings addition — route to a non-wash-blocked ETF!
         if i > 0 and i % 63 == 0:
-            lots.append({"shares": 2_500.0 / p, "basis": 2_500.0, "dt": dt, "etf": "VTI"})
+            clean_add_etfs = [e for e in pairs if dt > wash_until.get(e, pd.Timestamp("1990-01-01"))]
+            add_etf = clean_add_etfs[0] if clean_add_etfs else "VTI"
+            lots.append({"shares": 2_500.0 / p, "basis": 2_500.0, "dt": dt, "etf": add_etf})
             total_contributed += 2_500.0
 
         # Check each lot for >=5% unrealized loss -> swap to clean non-identical ETF
         new_lots = []
-        for lot in lots:
+        for idx_lot, lot in enumerate(lots):
             val = float(lot["shares"]) * p
             ret = val / float(lot["basis"]) - 1.0
-            if ret <= tlh_drop_trigger and (dt - lot["dt"]).days >= 7:
+            # Enforce BOTH forward AND backward 30-day wash-sale windows!
+            recent_same_etf = any(
+                j != idx_lot and other["etf"] == lot["etf"] and 0 <= (dt - other["dt"]).days <= 30
+                for j, other in enumerate(lots)
+            )
+            if ret <= tlh_drop_trigger and (dt - lot["dt"]).days >= 7 and not recent_same_etf:
                 avail = [e for e in pairs if e != lot["etf"] and dt > wash_until.get(e, pd.Timestamp("1990-01-01"))]
                 if avail:
                     loss = float(lot["basis"]) - val
@@ -486,7 +496,9 @@ def main() -> None:
     for k, v in tlh_res.items():
         print(f"  {k:<24}: {v}")
 
-    with open(ROOT / "output" / "real_vix_overlay_results.json", "w", encoding="utf-8") as f:
+    out_path = ROOT / "output" / "real_vix_overlay_results.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"overlay": rows, "combined": port_rows, "tlh": tlh_res}, f, indent=2)
 
 

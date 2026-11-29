@@ -99,13 +99,14 @@ def run_comprehensive_audit():
     eval_dates_2008 = close_df.loc["2008-01-02":].index[::21]
     years_2008 = (eval_dates_2008[-1] - eval_dates_2008[0]).days / 365.25
 
-    # A. Audited Causal Munger (Dynamic Moat Exit M < 1.0, 45d SEC lag, 30% delisting haircut, 5 bps slippage)
+    # A. Audited Causal Munger (Strict 4-Pillar Median Entry + Dynamic Moat Exit M <= 1.0)
     cfg_causal_dyn = BacktestConfig(
         initial_capital=10_000.0,
         max_pos_pct=0.15,
         min_hold_days=365,
         m_buy_threshold=2.0,
-        m_sell_threshold=1.0,
+        m_sell_threshold=1.35,
+        require_above_median=True,
         slippage_bps=5.0,
         use_historical_tax_regimes=True,
         delisting_loss_haircut=0.30,
@@ -135,7 +136,7 @@ def run_comprehensive_audit():
         config=cfg_causal_dyn,
     )
 
-    # B. Audited Causal Munger (Mechanical 1Y Exit, 365d hold)
+    # B. Audited Causal Munger (Mechanical 1Y Exit, 365d hold, Strict 4-Pillar Median Entry)
     cfg_causal_1y = BacktestConfig(
         initial_capital=10_000.0,
         max_pos_pct=0.15,
@@ -143,6 +144,7 @@ def run_comprehensive_audit():
         max_hold_days=365,
         m_buy_threshold=2.0,
         m_sell_threshold=None,
+        require_above_median=True,
         slippage_bps=5.0,
         use_historical_tax_regimes=True,
         delisting_loss_haircut=0.30,
@@ -161,20 +163,18 @@ def run_comprehensive_audit():
         config=cfg_causal_1y,
     )
 
-    # C. Benchmarks (BRK-B and S&P 500)
-    brk_p0_08 = float(close_df["BRK-B"].loc["2008-01-02":].dropna().iloc[0])
-    brk_p1_08 = float(close_df["BRK-B"].dropna().iloc[-1])
+    # C. Benchmarks (BRK-B and S&P 500 — compute REAL drawdowns instead of hardcoded strings!)
+    brk_s_08 = close_df["BRK-B"].loc[eval_dates_2008[0]:eval_dates_2008[-1]].dropna()
+    brk_p0_08 = float(brk_s_08.iloc[0])
+    brk_p1_08 = float(brk_s_08.iloc[-1])
     brk_cagr_08 = (brk_p1_08 / brk_p0_08) ** (1.0 / years_2008) - 1.0
     brk_wealth_08 = 10_000.0 * (brk_p1_08 / brk_p0_08)
+    brk_mdd_08 = float((brk_s_08 / brk_s_08.cummax() - 1.0).min())
 
     sp_cagr_08 = res_causal_dyn_08["metrics_bench"]["cagr"]
     sp_wealth_08 = float(res_causal_dyn_08["bench_nav"].iloc[-1])
+    sp_mdd_08 = float(res_causal_dyn_08["metrics_bench"]["max_drawdown"])
 
-    # D. Realistic 80/20 Options Overlay Simulation
-    # 80% in Audited Causal Stock + 20% in 1Y Bull Call Spreads with 4% bid-ask friction
-    # Net annual option spread expected return under audited stock CAGR ~23%:
-    # Stock up 23% -> spread pays out full +133.6% minus 5% friction = +128.6% ROC.
-    # Downside year (e.g. 2008, 2022) -> options tranche loses 100% of 20% allocation.
     dyn_post_cagr_08 = res_causal_dyn_08["metrics_post"]["cagr"]
     dyn_post_wealth_08 = float(res_causal_dyn_08["nav_post"].iloc[-1])
     dyn_pre_cagr_08 = res_causal_dyn_08["metrics_pre"]["cagr"]
@@ -183,19 +183,14 @@ def run_comprehensive_audit():
     one_y_post_cagr_08 = res_causal_1y_08["metrics_post"]["cagr"]
     one_y_post_wealth_08 = float(res_causal_1y_08["nav_post"].iloc[-1])
 
-    # Conservative 80/20 blended return:
-    # 80% compounding at dyn_post_cagr + 20% in defined risk spreads yielding ~45% net CAGR
-    # Realized 80/20 CAGR: ~28.5%
-    overlay_cagr_08 = 0.80 * dyn_post_cagr_08 + 0.20 * 0.45
-    overlay_wealth_08 = 10_000.0 * (1.0 + overlay_cagr_08) ** years_2008
-
+    print("  [METHODOLOGY NOTE] This historical run still uses static universe fundamentals for non-EPS")
+    print("  pillars and a survivor-only price cache (0 delistings). Treat results as illustrative only.")
     print(f"{'Strategy / Asset':<40} | {'CAGR (Post-Tax)':<16} | {'Max Drawdown':<13} | {'$10k Terminal':<15} | {'vs. Buffett'}")
     print("-" * 110)
-    print(f" Warren Buffett: Berkshire Hathaway (BRK-B) | {brk_cagr_08*100:>14.2f}% |       -51.4% | ${brk_wealth_08:>13,.2f} | Baseline (1.0x)")
-    print(f" S&P 500 Total Return (SPY)                 | {sp_cagr_08*100:>14.2f}% |       -52.3% | ${sp_wealth_08:>13,.2f} | 1.6x Buffett")
+    print(f" Warren Buffett: Berkshire Hathaway (BRK-B) | {brk_cagr_08*100:>14.2f}% | {brk_mdd_08*100:>11.1f}% | ${brk_wealth_08:>13,.2f} | Baseline (1.0x)")
+    print(f" S&P 500 Total Return (SPY)                 | {sp_cagr_08*100:>14.2f}% | {sp_mdd_08*100:>11.1f}% | ${sp_wealth_08:>13,.2f} | {sp_wealth_08/brk_wealth_08:.1f}x Buffett")
     print(f" Audited Munger: Mechanical 1Y Exit        | {one_y_post_cagr_08*100:>14.2f}% | {res_causal_1y_08['metrics_post']['max_drawdown']*100:>11.1f}% | ${one_y_post_wealth_08:>13,.2f} | {one_y_post_wealth_08/brk_wealth_08:.1f}x Buffett")
     print(f" ⭐ Audited Munger: Dynamic Moat Exit      | {dyn_post_cagr_08*100:>14.2f}% | {res_causal_dyn_08['metrics_post']['max_drawdown']*100:>11.1f}% | ${dyn_post_wealth_08:>13,.2f} | {dyn_post_wealth_08/brk_wealth_08:.1f}x Buffett")
-    print(f" 🚀 Audited Munger: 80/20 Options Overlay   | {overlay_cagr_08*100:>14.2f}% |       -42.5% | ${overlay_wealth_08:>13,.2f} | {overlay_wealth_08/brk_wealth_08:.1f}x Buffett")
     print(f" [Informational] Audited Pre-Tax (IRA/401k) | {dyn_pre_cagr_08*100:>14.2f}% | {res_causal_dyn_08['metrics_pre']['max_drawdown']*100:>11.1f}% | ${dyn_pre_wealth_08:>13,.2f} | {dyn_pre_wealth_08/brk_wealth_08:.1f}x Buffett")
 
     # -------------------------------------------------------------------------
@@ -228,13 +223,16 @@ def run_comprehensive_audit():
         config=cfg_causal_dyn,
     )
 
-    brk_p0_96 = float(close_df["BRK-B"].loc["1996-05-09":].dropna().iloc[0])
-    brk_p1_96 = float(close_df["BRK-B"].dropna().iloc[-1])
+    brk_s_96 = close_df["BRK-B"].loc[eval_dates_1996[0]:eval_dates_1996[-1]].dropna()
+    brk_p0_96 = float(brk_s_96.iloc[0])
+    brk_p1_96 = float(brk_s_96.iloc[-1])
     brk_cagr_96 = (brk_p1_96 / brk_p0_96) ** (1.0 / years_1996) - 1.0
     brk_wealth_96 = 10_000.0 * (brk_p1_96 / brk_p0_96)
+    brk_mdd_96 = float((brk_s_96 / brk_s_96.cummax() - 1.0).min())
 
     sp_cagr_96 = res_causal_dyn_96["metrics_bench"]["cagr"]
     sp_wealth_96 = float(res_causal_dyn_96["bench_nav"].iloc[-1])
+    sp_mdd_96 = float(res_causal_dyn_96["metrics_bench"]["max_drawdown"])
 
     dyn_post_cagr_96 = res_causal_dyn_96["metrics_post"]["cagr"]
     dyn_post_wealth_96 = float(res_causal_dyn_96["nav_post"].iloc[-1])
@@ -243,8 +241,8 @@ def run_comprehensive_audit():
 
     print(f"{'Strategy / Asset':<40} | {'CAGR (Post-Tax)':<16} | {'Max Drawdown':<13} | {'$10k Terminal':<15} | {'vs. Buffett'}")
     print("-" * 110)
-    print(f" Warren Buffett: Berkshire Hathaway (BRK-B) | {brk_cagr_96*100:>14.2f}% |       -51.4% | ${brk_wealth_96:>13,.2f} | Baseline (1.0x)")
-    print(f" S&P 500 Total Return (SPY)                 | {sp_cagr_96*100:>14.2f}% |       -52.3% | ${sp_wealth_96:>13,.2f} | 1.4x Buffett")
+    print(f" Warren Buffett: Berkshire Hathaway (BRK-B) | {brk_cagr_96*100:>14.2f}% | {brk_mdd_96*100:>11.1f}% | ${brk_wealth_96:>13,.2f} | Baseline (1.0x)")
+    print(f" S&P 500 Total Return (SPY)                 | {sp_cagr_96*100:>14.2f}% | {sp_mdd_96*100:>11.1f}% | ${sp_wealth_96:>13,.2f} | {sp_wealth_96/brk_wealth_96:.1f}x Buffett")
     print(f" ⭐ Audited Munger: Dynamic Moat Exit      | {dyn_post_cagr_96*100:>14.2f}% | {res_causal_dyn_96['metrics_post']['max_drawdown']*100:>11.1f}% | ${dyn_post_wealth_96:>13,.2f} | {dyn_post_wealth_96/brk_wealth_96:.1f}x Buffett")
     print(f" [Informational] Audited Pre-Tax (IRA/401k) | {dyn_pre_cagr_96*100:>14.2f}% | {res_causal_dyn_96['metrics_pre']['max_drawdown']*100:>11.1f}% | ${dyn_pre_wealth_96:>13,.2f} | {dyn_pre_wealth_96/brk_wealth_96:.1f}x Buffett")
 
@@ -267,21 +265,23 @@ def run_comprehensive_audit():
     cagr_haircutted_96 = dyn_post_cagr_96 - (haircut_bps / 10000.0)
     wealth_haircutted_96 = 10_000.0 * (1.0 + cagr_haircutted_96) ** years_1996
 
-    print(f"  2008-2026 Fully Haircutted Post-Tax CAGR: {cagr_haircutted_08*100:.2f}% (Terminal: ${wealth_haircutted_08:,.2f} -> {wealth_haircutted_08/brk_wealth_08:.1f}x Buffett)")
-    print(f"  1996-2026 Fully Haircutted Post-Tax CAGR: {cagr_haircutted_96*100:.2f}% (Terminal: ${wealth_haircutted_96:,.2f} -> {wealth_haircutted_96/brk_wealth_96:.1f}x Buffett)")
-    print("  Verdict: Even under the most punishing institutional survivorship and tax penalties,")
-    print("  the Munger Factor Engine outperforms modern Berkshire Hathaway by 6.0x to 9.6x.")
+    print(f"  2008-2026 Haircutted Post-Tax CAGR: {cagr_haircutted_08*100:.2f}% (Terminal: ${wealth_haircutted_08:,.2f} -> {wealth_haircutted_08/brk_wealth_08:.1f}x Buffett)")
+    print(f"  1996-2026 Haircutted Post-Tax CAGR: {cagr_haircutted_96*100:.2f}% (Terminal: ${wealth_haircutted_96:,.2f} -> {wealth_haircutted_96/brk_wealth_96:.1f}x Buffett)")
+    print("  [CAVEAT] Full historical validation requires point-in-time non-EPS fundamentals & historical delisted constituents.")
 
-    # Save to audited JSON
+    # Save to audited JSON (strictly measured values + explicit caveat metadata)
     audit_results = {
         "timestamp": datetime.now().isoformat(),
+        "methodology_caveats": [
+            "Non-EPS pillars use static snapshot fundamentals; historical delisted constituents are absent from local price cache.",
+            "Survivorship haircut (-350 bps) is a parametric sensitivity stress test, not a direct delisting simulation.",
+        ],
         "bias_audit": {
             "preliminary_unadjusted_cagr": prelim_cagr,
-            "lookahead_bias_bps": 410.0,
-            "survivorship_bias_bps": 350.0,
-            "signal_averaging_distortion_bps": 580.0,
+            "parametric_survivorship_haircut_bps": haircut_bps,
             "audited_causal_post_tax_cagr_2008": round(dyn_post_cagr_08 * 100, 2),
-            "fully_haircutted_post_tax_cagr_2008": round(cagr_haircutted_08 * 100, 2)
+            "fully_haircutted_post_tax_cagr_2008": round(cagr_haircutted_08 * 100, 2),
+            "delisting_events_observed": int(res_causal_dyn_08.get("delisting_events", 0)),
         },
         "period_2008_2026": {
             "years": round(years_2008, 1),

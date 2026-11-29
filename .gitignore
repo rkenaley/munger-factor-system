@@ -55,7 +55,12 @@ docs/*.synctex.gz
 data/historical_prices_1970_2026.pkl
 data/historical_prices_1970_2026.pkl.gz
 
-# Protect live client/personal Fidelity position exports & execution tickets from ever being committed
+# Protect environment secrets, private local configs, live Fidelity exports & execution tickets
+.env
+.env.*
+config.local.json
+data/coi_exclusions.local.json
+docs/archive/whitepaper_v1_personal_portfolio.*
 Portfolio_Positions_*.csv
 data/Portfolio_Positions_*.csv
 !data/Portfolio_Positions_Sample.csv

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import math
+import os
+import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .broker import BrokerInterface, IBKRBroker, SimulatedBroker
 from .config import BotConfig, ExecutionMode, TrancheConfig
@@ -29,12 +35,52 @@ from .signals import (
     fetch_live_market_regime,
     fetch_xsp_put_chain,
     generate_cash_sweep_intent,
+    generate_cash_sweep_sell_intent,
     generate_core_buy_intents,
     generate_roth_rebalance_sell_intents,
     generate_spread_exit_intents,
     generate_taxable_tlh_sell_intents,
     generate_xsp_overlay_intent,
 )
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+@contextmanager
+def _exclusive_cycle_lock(lock_path: Path) -> Iterator[None]:
+    """Prevents concurrent cron/task runs from clashing on IBKR client_id or SQLite state."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"pid={os.getpid()} started={datetime.now(timezone.utc).isoformat()}\n".encode("utf-8"))
+        os.close(fd)
+        fd = None
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"CONCURRENT RUN BLOCKED: Lockfile {lock_path} exists. "
+            f"Verify no other bot instance is active before clearing stale lock."
+        ) from exc
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class DualTrancheBotEngine:
@@ -119,8 +165,16 @@ class DualTrancheBotEngine:
                 exp_dt = run_date
 
             if exp_dt < run_date:
-                self.ledger.close_spread(sp.spread_id, run_date, 0.0, terminal_status="EXPIRED")
-                msg = f"Reconciled EXPIRED spread {sp.spread_id} (expiry {sp.expiry} < {run_date})."
+                # Expired OTM put credit spread keeps entry credit; ITM cash settlement requires broker statement check
+                est_pnl = round(sp.entry_credit * 100.0 * sp.contracts, 2)
+                self.ledger.close_spread(
+                    sp.spread_id,
+                    run_date,
+                    est_pnl,
+                    terminal_status="EXPIRED",
+                    account_id=tranche.account_id,
+                )
+                msg = f"Reconciled EXPIRED spread {sp.spread_id} (expiry {sp.expiry} < {run_date}, est PnL=${est_pnl:+,.2f})."
                 self.ledger.log_event("SPREAD_EXPIRED", msg, account_id=tranche.account_id, symbol=sp.symbol)
                 notes.append(msg)
                 continue
@@ -129,10 +183,41 @@ class DualTrancheBotEngine:
                 s_pos = broker_leg_keys.get(s_key, 0.0)
                 l_pos = broker_leg_keys.get(l_key, 0.0)
                 if s_pos >= 0.0 and l_pos <= 0.0:
-                    self.ledger.close_spread(sp.spread_id, run_date, 0.0, terminal_status="MANUAL_CLOSED")
+                    self.ledger.close_spread(
+                        sp.spread_id,
+                        run_date,
+                        0.0,
+                        terminal_status="MANUAL_CLOSED",
+                        account_id=tranche.account_id,
+                    )
                     msg = f"Reconciled MANUAL_CLOSED spread {sp.spread_id} (absent from IBKR positions)."
                     self.ledger.log_event("SPREAD_MANUAL_CLOSED", msg, level="WARN", account_id=tranche.account_id, symbol=sp.symbol)
                     notes.append(msg)
+                elif s_pos < 0.0 and l_pos <= 0.0:
+                    # Single-leg mismatch (long wing missing!) -> DO NOT auto-close as combo (would open naked short put!)
+                    self.ledger.close_spread(
+                        sp.spread_id,
+                        run_date,
+                        0.0,
+                        terminal_status="MANUAL_INTERVENTION_REQUIRED",
+                        account_id=tranche.account_id,
+                    )
+                    msg = (
+                        f"CRITICAL SINGLE-LEG MISMATCH on {sp.spread_id}: short_pos={s_pos}, long_pos={l_pos}. "
+                        f"Marked MANUAL_INTERVENTION_REQUIRED to prevent opening a naked short put."
+                    )
+                    self.ledger.log_event("SPREAD_LEG_MISMATCH", msg, level="ERROR", account_id=tranche.account_id, symbol=sp.symbol)
+                    notes.append(msg)
+                elif s_pos < 0.0 and l_pos > 0.0:
+                    matched_contracts = int(min(abs(s_pos), l_pos))
+                    if 0 < matched_contracts < sp.contracts:
+                        self.ledger.update_spread_contracts(sp.spread_id, tranche.account_id, matched_contracts)
+                        msg = (
+                            f"Reconciled PARTIAL MANUAL CLOSE on {sp.spread_id}: "
+                            f"shrunk tracked contracts {sp.contracts} -> {matched_contracts}."
+                        )
+                        self.ledger.log_event("SPREAD_PARTIAL_RECONCILE", msg, level="WARN", account_id=tranche.account_id, symbol=sp.symbol)
+                        notes.append(msg)
 
         for key, pos in broker_leg_keys.items():
             if key not in tracked_keys and abs(pos) > 0.0:
@@ -181,14 +266,15 @@ class DualTrancheBotEngine:
             })
             return None
 
-        # Critic #2 Fix #11: Wrap broker.submit_order in try/except so orders NEVER stick in RESERVED!
+        # Wrap broker.submit_order in try/except so orders NEVER stick in RESERVED;
+        # mark broker exceptions as UNKNOWN_LIVE so idempotency blocks duplicate submission!
         try:
             result = self.broker.submit_order(intent, mkt)
         except Exception as exc:
             result = ExecutionResult(
                 idempotency_key=intent.idempotency_key,
-                status="ERROR",
-                message=f"Broker exception during submit_order: {exc}",
+                status="UNKNOWN_LIVE",
+                message=f"Broker exception during submit_order (marked UNKNOWN_LIVE): {exc}",
             )
             self.ledger.log_event(
                 "BROKER_ERROR",
@@ -198,8 +284,10 @@ class DualTrancheBotEngine:
                 symbol=intent.symbol,
             )
 
-        self.ledger.finalize_order(intent, result)
-        self._reconcile_post_fill(intent, result, run_date)
+        # Atomic transaction: finalize order + fill + tax_lot/open_spread/wash_sale_block commit together!
+        with self.ledger.atomic_transaction():
+            self.ledger.finalize_order(intent, result)
+            self._reconcile_post_fill(intent, result, run_date)
 
         executed.append({
             "idempotency_key": intent.idempotency_key,
@@ -239,176 +327,209 @@ class DualTrancheBotEngine:
             self.ledger.log_event("BOOT_SAFETY_BLOCK", "; ".join(all_boot_errors), level="ERROR")
             raise PermissionError("SAFETY BLOCK:\n  - " + "\n  - ".join(all_boot_errors))
 
-        self.broker.connect()
-        try:
-            mkt = regime or fetch_live_market_regime(self.config)
-            chain_tuple = (
-                xsp_chain_tuple
-                if xsp_chain_tuple is not None
-                else fetch_xsp_put_chain(self.config, mkt, run_date)
-            )
+        lock_path = self.config.effective_db_path.with_suffix(".lock")
+        with _exclusive_cycle_lock(lock_path):
+            self.broker.connect()
+            try:
+                mkt = copy.deepcopy(regime) if regime is not None else fetch_live_market_regime(self.config)
+                # In PAPER/LIVE modes, overlay live IBKR reqTickers() quotes onto MarketRegime before sizing!
+                if self.config.mode != ExecutionMode.DRY_RUN:
+                    all_syms: List[str] = ["SPY", "XSP", "VIX", "VIX3M"]
+                    for tr_c in self.config.tranches:
+                        all_syms.extend(sorted(tr_c.allowed_equity_symbols))
+                    self.broker.refresh_live_quotes(all_syms, mkt)
 
-            tranche_reports: List[Dict[str, Any]] = []
-            for tranche in self.config.tranches:
-                snap = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                reconcile_notes = self._reconcile_broker_options(tranche, snap, run_date)
-                # Refresh snapshot after option reconciliation
-                snap = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-
-                self.ledger.record_daily_nav(
-                    trade_date=run_date,
-                    account_id=tranche.account_id,
-                    nav_usd=snap.nav_usd,
-                    cash_usd=snap.cash_usd,
-                    options_risk_usd=snap.total_open_options_risk_usd,
-                    vix=mkt.vix,
-                    vrp_pts=mkt.vrp_vol_pts,
+                chain_tuple = (
+                    xsp_chain_tuple
+                    if xsp_chain_tuple is not None
+                    else fetch_xsp_put_chain(self.config, mkt, run_date)
                 )
 
-                executed: List[Dict[str, Any]] = []
-                rejected: List[Dict[str, Any]] = []
+                tranche_reports: List[Dict[str, Any]] = []
+                for tranche in self.config.tranches:
+                    # Isolate each tranche with its own MarketRegime copy + try/except so a Taxable failure
+                    # NEVER blocks Roth IRA emergency XSP exits or report generation!
+                    tranche_mkt = copy.deepcopy(mkt)
+                    tranche_mkt.live_spread_marks_verified = False
+                    try:
+                        snap = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        reconcile_notes = self._reconcile_broker_options(tranche, snap, run_date)
+                        snap = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
 
-                # --------------------------------------------------------------
-                # TIER 1: Risk-Reducing XSP Exits (Live IBKR Marks in Paper/Live)
-                # --------------------------------------------------------------
-                marks = live_spread_marks
-                if marks is None and snap.open_spreads:
-                    broker_marks = self.broker.get_live_spread_marks(snap.open_spreads)
-                    if broker_marks:
-                        marks = broker_marks
-                        mkt.live_spread_marks_verified = True
+                        self.ledger.record_daily_nav(
+                            trade_date=run_date,
+                            account_id=tranche.account_id,
+                            nav_usd=snap.nav_usd,
+                            cash_usd=snap.cash_usd,
+                            options_risk_usd=snap.total_open_options_risk_usd,
+                            vix=tranche_mkt.vix,
+                            vrp_pts=tranche_mkt.vrp_vol_pts,
+                        )
 
-                for exit_intent in generate_spread_exit_intents(
-                    self.config, tranche, snap, mkt, run_date, live_spread_marks=marks
-                ):
-                    self._execute_intent(exit_intent, tranche, mkt, run_date, executed, rejected)
+                        executed: List[Dict[str, Any]] = []
+                        rejected: List[Dict[str, Any]] = []
 
-                # --------------------------------------------------------------
-                # TIER 2: Automated Taxable Cross-Index TLH (Sell -> Paired Buy)
-                # --------------------------------------------------------------
-                snap_t2 = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                for tlh_sell in generate_taxable_tlh_sell_intents(
-                    self.config, tranche, snap_t2, mkt, self.ledger, run_date
-                ):
-                    sell_res = self._execute_intent(tlh_sell, tranche, mkt, run_date, executed, rejected)
-                    if sell_res is not None and sell_res.filled_qty > 0:
-                        filled_proceeds = sell_res.filled_qty * sell_res.avg_fill_price - sell_res.commission_usd
-                        tlh_buy = build_paired_tlh_buy_intent(tlh_sell, filled_proceeds, mkt, run_date)
-                        if tlh_buy is not None:
-                            self._execute_intent(tlh_buy, tranche, mkt, run_date, executed, rejected)
+                        # TIER 1: Risk-Reducing XSP Exits (fund debit from SGOV/USFR via CASH_SWEEP_SELL if cash short!)
+                        marks = live_spread_marks
+                        if marks is None and snap.open_spreads:
+                            broker_marks = self.broker.get_live_spread_marks(snap.open_spreads)
+                            if broker_marks:
+                                marks = broker_marks
+                                tranche_mkt.live_spread_marks_verified = True
 
-                # --------------------------------------------------------------
-                # TIER 3a: Roth 0%-Tax Drift Trims (Execute BEFORE buys!)
-                # --------------------------------------------------------------
-                snap_t3a = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                for trim_intent in generate_roth_rebalance_sell_intents(
-                    self.config, tranche, snap_t3a, mkt, run_date
-                ):
-                    self._execute_intent(trim_intent, tranche, mkt, run_date, executed, rejected)
+                        exit_intents = generate_spread_exit_intents(
+                            self.config, tranche, snap, tranche_mkt, run_date, live_spread_marks=marks
+                        )
+                        if exit_intents:
+                            total_exit_debit = sum(ei.limit_price * 100.0 * ei.quantity for ei in exit_intents)
+                            sweep_sell = generate_cash_sweep_sell_intent(
+                                self.config,
+                                tranche,
+                                snap,
+                                tranche_mkt,
+                                run_date,
+                                required_cash_usd=total_exit_debit,
+                                reason="Liquidate T-Bill sweep ETF to fund urgent XSP spread close",
+                            )
+                            if sweep_sell is not None:
+                                self._execute_intent(sweep_sell, tranche, tranche_mkt, run_date, executed, rejected)
+                        for exit_intent in exit_intents:
+                            self._execute_intent(exit_intent, tranche, tranche_mkt, run_date, executed, rejected)
 
-                # --------------------------------------------------------------
-                # TIER 3b: Core ETF Deployment (Re-sized on real post-sell cash!)
-                # --------------------------------------------------------------
-                snap_t3b = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                for buy_intent in generate_core_buy_intents(
-                    self.config, tranche, snap_t3b, mkt, self.ledger, run_date
-                ):
-                    self._execute_intent(buy_intent, tranche, mkt, run_date, executed, rejected)
+                        # TIER 2: Automated Taxable Cross-Index TLH (Sell -> Paired Buy)
+                        snap_t2 = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        for tlh_sell in generate_taxable_tlh_sell_intents(
+                            self.config, tranche, snap_t2, tranche_mkt, self.ledger, run_date
+                        ):
+                            sell_res = self._execute_intent(tlh_sell, tranche, tranche_mkt, run_date, executed, rejected)
+                            if sell_res is not None and sell_res.filled_qty > 0:
+                                filled_proceeds = sell_res.filled_qty * sell_res.avg_fill_price - sell_res.commission_usd
+                                tlh_buy = build_paired_tlh_buy_intent(tlh_sell, filled_proceeds, tranche_mkt, run_date)
+                                if tlh_buy is not None:
+                                    self._execute_intent(tlh_buy, tranche, tranche_mkt, run_date, executed, rejected)
 
-                # --------------------------------------------------------------
-                # TIER 3c: Residual Cash Sweep into SGOV / USFR (Post-buy cash!)
-                # --------------------------------------------------------------
-                snap_t3c = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                sweep_intent = generate_cash_sweep_intent(
-                    self.config, tranche, snap_t3c, mkt, self.ledger, run_date
-                )
-                if sweep_intent is not None:
-                    self._execute_intent(sweep_intent, tranche, mkt, run_date, executed, rejected)
+                        # TIER 3a: Roth 0%-Tax Drift Trims
+                        snap_t3a = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        for trim_intent in generate_roth_rebalance_sell_intents(
+                            self.config, tranche, snap_t3a, tranche_mkt, run_date
+                        ):
+                            self._execute_intent(trim_intent, tranche, tranche_mkt, run_date, executed, rejected)
 
-                # --------------------------------------------------------------
-                # TIER 4: Strictly VRP-Gated European XSP Put Credit Spread
-                # --------------------------------------------------------------
-                snap_t4 = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                xsp_intent, xsp_diag = generate_xsp_overlay_intent(
-                    self.config, tranche, snap_t4, mkt, run_date, chain_tuple
-                )
-                if xsp_intent is not None:
-                    self._execute_intent(xsp_intent, tranche, mkt, run_date, executed, rejected)
+                        # TIER 3b: Core ETF Deployment
+                        snap_t3b = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        for buy_intent in generate_core_buy_intents(
+                            self.config, tranche, snap_t3b, tranche_mkt, self.ledger, run_date
+                        ):
+                            self._execute_intent(buy_intent, tranche, tranche_mkt, run_date, executed, rejected)
 
-                post_snap = self.broker.get_account_snapshot(tranche, mkt, self.ledger)
-                daily_dd, dd_30 = self.ledger.get_rolling_drawdowns(
-                    tranche.account_id, post_snap.nav_usd, run_date
-                )
-                tranche_reports.append({
-                    "account_id": tranche.account_id,
-                    "account_type": tranche.account_type.value,
-                    "pre_nav_usd": round(snap.nav_usd, 2),
-                    "post_nav_usd": round(post_snap.nav_usd, 2),
-                    "post_cash_usd": round(post_snap.cash_usd, 2),
-                    "post_positions": post_snap.positions,
-                    "open_spreads_count": len(post_snap.open_spreads),
-                    "open_options_risk_usd": round(post_snap.total_open_options_risk_usd, 2),
-                    "daily_dd_pct": round(daily_dd * 100.0, 2),
-                    "rolling_30d_dd_pct": round(dd_30 * 100.0, 2),
-                    "xsp_gate_status": xsp_diag,
-                    "reconcile_notes": reconcile_notes,
-                    "executed": executed,
-                    "rejected": rejected,
-                })
+                        # TIER 3c: Residual Cash Sweep into SGOV / USFR
+                        snap_t3c = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        sweep_intent = generate_cash_sweep_intent(
+                            self.config, tranche, snap_t3c, tranche_mkt, self.ledger, run_date
+                        )
+                        if sweep_intent is not None:
+                            self._execute_intent(sweep_intent, tranche, tranche_mkt, run_date, executed, rejected)
 
-            advisory = build_advisory_munger_digest(self.config, self.firewall.coi_blocked)
-            report = {
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "trade_date": run_date.isoformat(),
-                "mode": self.config.mode.value,
-                "db_path": str(self.config.effective_db_path),
-                "paper_soak": self.ledger.get_paper_soak_metrics(self.config.paper_soak_db_path),
-                "tax_profile": {
-                    "combined_stcg_pct": round(self.config.tax.combined_stcg_rate * 100.0, 1),
-                    "combined_ltcg_pct": round(self.config.tax.combined_ltcg_rate * 100.0, 1),
-                    "sec1256_blended_pct": round(self.config.tax.sec1256_blended_rate * 100.0, 1),
-                    "tbill_state_exempt_pct": round(self.config.tax.tbill_effective_rate * 100.0, 1),
-                },
-                "market_regime": {
-                    "spy_spot": round(mkt.spy_spot, 2),
-                    "xsp_spot": round(mkt.xsp_spot, 2),
-                    "vix": round(mkt.vix, 2),
-                    "vix3m": round(mkt.vix3m, 2),
-                    "vix_term_ratio": round(mkt.vix_term_ratio, 3) if mkt.vix3m > 0 else None,
-                    "rv21_spy_pct": round(mkt.rv21_spy_pct, 2) if mkt.rv21_spy_pct < 1e6 else None,
-                    "effective_iv30_pct": round(mkt.effective_iv30_pct, 2),
-                    "vrp_vol_pts": round(mkt.vrp_vol_pts, 2) if abs(mkt.vrp_vol_pts) < 1e6 else None,
-                    "quote_age_seconds": round(mkt.quote_age_seconds, 1) if mkt.quote_age_seconds < 1e9 else None,
-                    "etf_prices": {
-                        k: round(v, 2)
-                        for k, v in sorted(mkt.prices.items())
-                        if k in {"ITOT", "SCHB", "SCHG", "VUG", "SGOV", "VOO", "VGT", "USFR", "SPY", "XSP"}
+                        # TIER 4: Strictly VRP-Gated European XSP Put Credit Spread
+                        snap_t4 = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        xsp_intent, xsp_diag = generate_xsp_overlay_intent(
+                            self.config, tranche, snap_t4, tranche_mkt, run_date, chain_tuple
+                        )
+                        if xsp_intent is not None:
+                            self._execute_intent(xsp_intent, tranche, tranche_mkt, run_date, executed, rejected)
+
+                        post_snap = self.broker.get_account_snapshot(tranche, tranche_mkt, self.ledger)
+                        daily_dd, dd_30 = self.ledger.get_rolling_drawdowns(
+                            tranche.account_id, post_snap.nav_usd, run_date
+                        )
+                        tranche_reports.append({
+                            "account_id": tranche.account_id,
+                            "account_type": tranche.account_type.value,
+                            "pre_nav_usd": round(snap.nav_usd, 2),
+                            "post_nav_usd": round(post_snap.nav_usd, 2),
+                            "post_cash_usd": round(post_snap.cash_usd, 2),
+                            "post_positions": post_snap.positions,
+                            "open_spreads_count": len(post_snap.open_spreads),
+                            "open_options_risk_usd": round(post_snap.total_open_options_risk_usd, 2),
+                            "daily_dd_pct": round(daily_dd * 100.0, 2),
+                            "rolling_30d_dd_pct": round(dd_30 * 100.0, 2),
+                            "xsp_gate_status": xsp_diag,
+                            "reconcile_notes": reconcile_notes,
+                            "executed": executed,
+                            "rejected": rejected,
+                        })
+                    except Exception as exc:
+                        err_msg = f"TRANCHE_CYCLE_ERROR ({tranche.account_id}): {exc}"
+                        self.ledger.log_event("TRANCHE_ERROR", err_msg, level="ERROR", account_id=tranche.account_id)
+                        tranche_reports.append({
+                            "account_id": tranche.account_id,
+                            "account_type": tranche.account_type.value,
+                            "pre_nav_usd": 0.0,
+                            "post_nav_usd": 0.0,
+                            "post_cash_usd": 0.0,
+                            "post_positions": {},
+                            "open_spreads_count": 0,
+                            "open_options_risk_usd": 0.0,
+                            "daily_dd_pct": 0.0,
+                            "rolling_30d_dd_pct": 0.0,
+                            "xsp_gate_status": err_msg,
+                            "reconcile_notes": [err_msg],
+                            "executed": [],
+                            "rejected": [],
+                        })
+
+                advisory = build_advisory_munger_digest(self.config, self.firewall.coi_blocked)
+                report = {
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "trade_date": run_date.isoformat(),
+                    "mode": self.config.mode.value,
+                    "db_path": str(self.config.effective_db_path),
+                    "paper_soak": self.ledger.get_paper_soak_metrics(self.config.paper_soak_db_path),
+                    "tax_profile": {
+                        "combined_stcg_pct": round(self.config.tax.combined_stcg_rate * 100.0, 2),
+                        "combined_ltcg_pct": round(self.config.tax.combined_ltcg_rate * 100.0, 2),
+                        "sec1256_blended_pct": round(self.config.tax.sec1256_blended_rate * 100.0, 2),
+                        "tbill_state_exempt_pct": round(self.config.tax.tbill_effective_rate * 100.0, 2),
                     },
-                },
-                "compliance": {
-                    "coi_blocked_count": len(self.firewall.coi_blocked),
-                    "medtech_blocked": sorted(self.firewall.medtech_tickers) if self.config.risk.block_medtech_review else [],
-                    "fidelity_shadow_tickers": sorted(self.firewall.fidelity_shadow.keys()),
-                    "fidelity_export_date": self.firewall.fidelity_export_date.isoformat() if self.firewall.fidelity_export_date else None,
-                },
-                "tranches": tranche_reports,
-                "advisory_munger_watchlist": advisory,
-            }
+                    "market_regime": {
+                        "spy_spot": round(mkt.spy_spot, 2) if math.isfinite(mkt.spy_spot) else None,
+                        "xsp_spot": round(mkt.xsp_spot, 2) if math.isfinite(mkt.xsp_spot) else None,
+                        "vix": round(mkt.vix, 2) if math.isfinite(mkt.vix) else None,
+                        "vix3m": round(mkt.vix3m, 2) if math.isfinite(mkt.vix3m) else None,
+                        "vix_term_ratio": round(mkt.vix_term_ratio, 3) if (mkt.vix3m > 0 and math.isfinite(mkt.vix_term_ratio)) else None,
+                        "rv21_spy_pct": round(mkt.rv21_spy_pct, 2) if math.isfinite(mkt.rv21_spy_pct) else None,
+                        "effective_iv30_pct": round(mkt.effective_iv30_pct, 2) if math.isfinite(mkt.effective_iv30_pct) else None,
+                        "vrp_vol_pts": round(mkt.vrp_vol_pts, 2) if math.isfinite(mkt.vrp_vol_pts) else None,
+                        "quote_age_seconds": round(mkt.quote_age_seconds, 1) if math.isfinite(mkt.quote_age_seconds) else None,
+                        "etf_prices": {
+                            k: round(v, 2)
+                            for k, v in sorted(mkt.prices.items())
+                            if k in {"ITOT", "SCHB", "SCHG", "VUG", "SGOV", "VOO", "VGT", "USFR", "SPY", "XSP"} and math.isfinite(v)
+                        },
+                    },
+                    "compliance": {
+                        "coi_blocked_count": len(self.firewall.coi_blocked),
+                        "medtech_blocked": sorted(self.firewall.medtech_tickers) if self.config.risk.block_medtech_review else [],
+                        "fidelity_shadow_tickers": sorted(self.firewall.fidelity_shadow.keys()),
+                        "fidelity_export_date": self.firewall.fidelity_export_date.isoformat() if self.firewall.fidelity_export_date else None,
+                    },
+                    "tranches": tranche_reports,
+                    "advisory_munger_watchlist": advisory,
+                }
 
-            if write_reports:
-                self._write_reports(report)
-            return report
-        finally:
-            self.broker.disconnect()
+                if write_reports:
+                    self._write_reports(report)
+                return report
+            finally:
+                self.broker.disconnect()
 
     def _reconcile_post_fill(self, intent: OrderIntent, result: ExecutionResult, run_date: date) -> None:
         """
-        Critic #2 Fixes #2, #17, #22, #27:
         Reconciles ANY `result.filled_qty > 0` regardless of terminal status (including
-        PARTIALLY_FILLED or CANCELLED-after-partial-fill!), splits partial lots cleanly,
-        consumes FIFO lots on non-lot-specific equity sells, and persists qualified conIds!
+        PARTIALLY_FILLED, SIGN_ANOMALY_FILLED, UNKNOWN_LIVE, or CANCELLED-after-partial-fill!)
+        so a real filled IBKR equity or option position can NEVER go untracked!
         """
-        if result.filled_qty <= 0 or result.status == "ERROR":
+        if result.filled_qty <= 0:
             return
 
         if intent.asset_class == AssetClass.EQUITY:
@@ -449,7 +570,7 @@ class DualTrancheBotEngine:
             short_cid = result.raw_order_spec.get("short_con_id", s_leg.con_id)
             long_cid = result.raw_order_spec.get("long_con_id", l_leg.con_id)
             sp = OpenSpreadPosition(
-                spread_id=intent.spread_id or f"XSP-{s_leg.expiry}-{s_leg.strike:.2f}P-{l_leg.strike:.2f}P-{run_date.isoformat()}",
+                spread_id=intent.spread_id or f"XSP-{intent.account_id}-{s_leg.expiry}-{s_leg.strike:.2f}P-{l_leg.strike:.2f}P-{run_date.isoformat()}",
                 account_id=intent.account_id,
                 account_type=intent.account_type,
                 symbol=intent.symbol.upper(),
@@ -473,15 +594,30 @@ class DualTrancheBotEngine:
                 run_date,
                 realized,
                 closed_contracts=result.filled_qty,
+                account_id=intent.account_id,
             )
 
     def _write_reports(self, report: Dict[str, Any]) -> None:
         out_dir = self.config.resolve_path(self.config.report_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        json_path = out_dir / "ibkr_bot_report.json"
-        md_path = out_dir / "ibkr_bot_report.md"
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, default=str)
+        safe_mode = self.config.mode.value.replace("-", "_")
+        json_text = json.dumps(_sanitize_json_obj(report), indent=2, default=str, allow_nan=False)
+
+        def _atomic_write(path: Path, text: str) -> None:
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+        _atomic_write(out_dir / f"ibkr_bot_report_{safe_mode}.json", json_text)
+        _atomic_write(out_dir / "ibkr_bot_report.json", json_text)
 
         mkt = report["market_regime"]
         vrp_str = f"{mkt['vrp_vol_pts']:+.2f}" if mkt["vrp_vol_pts"] is not None else "N/A"
@@ -530,5 +666,6 @@ class DualTrancheBotEngine:
             for item in report["advisory_munger_watchlist"]:
                 lines.append(f"- **`{item['symbol']}`** (`{item['status']}`): {item['note']}")
 
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        md_text = "\n".join(lines) + "\n"
+        _atomic_write(out_dir / f"ibkr_bot_report_{safe_mode}.md", md_text)
+        _atomic_write(out_dir / "ibkr_bot_report.md", md_text)

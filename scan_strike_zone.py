@@ -54,7 +54,7 @@ def run_strike_zone_scan(
     print("=" * 96)
 
     # 1. Load Dataset (full master cache)
-    close_df_full, gspc_close, fund_dict, eps_dict, is_synthetic = load_or_generate_dataset("data")
+    close_df_full, gspc_close, fund_dict, eps_dict, is_synthetic = load_or_generate_dataset(ROOT_DIR / "data")
 
     # 2. Staleness Circuit Breaker (run on full dataset BEFORE universe slicing to preserve all columns)
     is_stale, lag_hours, latest_dt = check_data_freshness(close_df_full)
@@ -63,7 +63,7 @@ def run_strike_zone_scan(
         close_df_full, gspc_close = refresh_live_intraday_prices(
             close_df=close_df_full,
             gspc_close=gspc_close,
-            save_path="data/historical_prices_1970_2026.pkl.xz",
+            save_path=ROOT_DIR / "data" / "historical_prices_1970_2026.pkl.xz",
         )
     else:
         print(f"[CIRCUIT BREAKER] Price cache is fresh ({lag_hours:.1f}h lag; latest bar: {latest_dt.strftime('%Y-%m-%d')}).")
@@ -188,24 +188,28 @@ def run_strike_zone_scan(
     passed_med_dict: Dict[str, bool] = {}
 
     for t in close_df.columns:
-        if t in coi_excluded:
-            continue
         raw_m = float(scores_raw.loc[dt_last, t]) if pd.notna(scores_raw.loc[dt_last, t]) else 0.0
         clean_m = float(scores_clean.loc[dt_last, t]) if pd.notna(scores_clean.loc[dt_last, t]) else 0.0
 
-        clean_s5y = round(float(clean_fund.get(t, {}).get("sales5y", 0.0)), 1)
-        roic = round(float(clean_fund.get(t, {}).get("roic_proxy", 0.0)) * 100.0, 1)
-        pe = round(float(clean_fund.get(t, {}).get("pe", 25.0)), 1)
-        pb = round(float(clean_fund.get(t, {}).get("pb", 0.0)), 2)
-        nd_ebitda = round(float(clean_fund.get(t, {}).get("net_debt_to_ebitda", 1.2)), 2)
+        raw_s5y = float(clean_fund.get(t, {}).get("sales5y", 0.0))
+        raw_roic_pct = float(clean_fund.get(t, {}).get("roic_proxy", 0.0)) * 100.0
+        raw_pe = float(clean_fund.get(t, {}).get("pe", 25.0))
+        raw_pb = float(clean_fund.get(t, {}).get("pb", 0.0))
+        raw_nd_ebitda = float(clean_fund.get(t, {}).get("net_debt_to_ebitda", 1.2))
+
+        clean_s5y = round(raw_s5y, 1)
+        roic = round(raw_roic_pct, 1)
+        pe = round(raw_pe, 1)
+        pb = round(raw_pb, 2)
+        nd_ebitda = round(raw_nd_ebitda, 2)
 
         cyc = extract_ticker_cycle_snapshot(cycle_diag, dt_last, t)
         eng_med = bool(med_clean.loc[dt_last, t]) if t in med_clean.columns else False
 
-        pass_g = bool(clean_s5y >= med_g)
-        pass_r = bool(roic >= med_r)
-        pass_y = bool(0.0 < pe <= med_y)
-        pass_s = bool(nd_ebitda <= med_nd and nd_ebitda <= 2.5)
+        pass_g = bool(raw_s5y >= med_g)
+        pass_r = bool(raw_roic_pct >= med_r)
+        pass_y = bool(0.0 < raw_pe <= med_y)
+        pass_s = bool(raw_nd_ebitda <= med_nd and raw_nd_ebitda <= 2.5)
         passed_count = int(pass_g) + int(pass_r) + int(pass_y) + int(pass_s)
         failed_pillars = [
             lbl for lbl, ok in [("Growth", pass_g), ("ROIC", pass_r), ("P/E", pass_y), ("Solvency", pass_s)] if not ok
@@ -219,7 +223,11 @@ def run_strike_zone_scan(
         conviction_m = round(clean_m * insider_mult, 2)
         conviction_scores[t] = conviction_m
 
-        is_strike_zone = bool(clean_m >= 2.0 and passed_med)
+        # Skip COI-excluded tickers from buy/watchlist screener tables (while preserving scores for held-lot reporting)
+        if t in coi_excluded:
+            continue
+
+        is_strike_zone = bool(conviction_m >= 2.0 and passed_med)
         status, is_trap = classify_candidate_audit_status(
             raw_m=raw_m,
             clean_m=clean_m,
@@ -347,6 +355,7 @@ def run_strike_zone_scan(
         eval_date=dt_last,
         munger_scores=conviction_scores,
         immunized_flags=passed_med_dict,
+        coi_excluded=coi_excluded,
     )
 
     if not fidelity_df.empty:
@@ -381,9 +390,9 @@ def run_strike_zone_scan(
     return df
 
 
-if __name__ == "__main__":
+def main() -> None:
     import argparse
-    parser = argparse.ArgumentParser(description="Live Munger Factor Strike-Zone Scanner (v2.3.0)")
+    parser = argparse.ArgumentParser(description="Live Munger Factor Strike-Zone Scanner (v2.4.0)")
     parser.add_argument(
         "--universe", "-u",
         choices=["sp900", "sp500", "composite", "all"],
@@ -393,7 +402,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--include-coi",
         action="store_true",
-        help="Include restricted sector conflict-of-interest Biotech/Pharma tickers in screener output"
+        help="Include sector COI-excluded Biotech/Pharma tickers in screener output"
     )
     parser.add_argument(
         "--include-10b5-1",
@@ -406,3 +415,7 @@ if __name__ == "__main__":
         include_coi=args.include_coi,
         exclude_10b5_1=not args.include_10b5_1,
     )
+
+
+if __name__ == "__main__":
+    main()

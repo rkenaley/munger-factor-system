@@ -37,28 +37,45 @@ _NORM = NormalDist(0.0, 1.0)
 EXCLUDED_TICKERS = {"SNDK"}
 
 
-def load_coi_excluded_tickers(data_dir: Path | str = "data") -> set[str]:
-    """Load sector conflict-of-interest (Biotech/Pharma) ticker exclusions."""
+def load_coi_excluded_tickers(
+    data_dir: Path | str = "data",
+    include_medtech_review: bool = True,
+    fail_closed: bool = False,
+) -> set[str]:
+    """Load sector conflict-of-interest (Biotech/Pharma + optional MedTech) ticker exclusions.
+
+    Prefers gitignored `coi_exclusions.local.json` when present, falling back to
+    tracked `coi_exclusions.json`.
+    """
     data_path = Path(data_dir)
     if not data_path.exists():
         alt_path = Path(__file__).resolve().parent / data_dir
         if alt_path.exists():
             data_path = alt_path
 
-    coi_file = data_path / "coi_exclusions.json"
+    local_coi = data_path / "coi_exclusions.local.json"
+    coi_file = local_coi if local_coi.exists() else (data_path / "coi_exclusions.json")
     if not coi_file.exists():
+        if fail_closed:
+            raise RuntimeError(f"COI exclusion file missing at {coi_file}")
         return set()
 
     try:
         with open(coi_file, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-    except Exception:
+    except Exception as exc:
+        if fail_closed:
+            raise RuntimeError(f"Failed to parse COI exclusion file {coi_file}: {exc}") from exc
         return set()
 
     if not cfg.get("enabled", True):
+        if fail_closed:
+            raise RuntimeError(f"COI exclusion policy is disabled in {coi_file}")
         return set()
 
     excluded = {str(t).upper().strip() for t in cfg.get("excluded_tickers", []) if t}
+    if include_medtech_review:
+        excluded |= {str(t).upper().strip() for t in cfg.get("medtech_review_tickers", []) if t}
     excluded_themes = {str(th).strip().lower() for th in cfg.get("excluded_themes", []) if th}
 
     sp900_file = data_path / "sp900_universe.json"
@@ -74,6 +91,9 @@ def load_coi_excluded_tickers(data_dir: Path | str = "data") -> set[str]:
                             excluded.add(str(ticker).upper().strip())
         except Exception:
             pass
+
+    if fail_closed and not excluded:
+        raise RuntimeError(f"COI exclusion list resolved empty from {coi_file}")
 
     return excluded
 
@@ -258,9 +278,10 @@ def sanitize_universe_fundamentals(fund_dict: Dict, eps_dict: Dict) -> Dict:
 
         # 2. Balance-Sheet Float / Leverage ROIC & P/E Normalization
         if profile == "INSURANCE_OR_BANK":
-            # Policyholder float / deposit leverage adjustment (cap at 13.5% through-cycle franchise return)
-            m["roic_raw_unadjusted"] = raw_roic
-            m["roic_proxy"] = round(min(raw_roic / 2.2, 0.135), 3)
+            # Policyholder float / deposit leverage adjustment (cap positive ROE at 13.5%; never halve negative ROIC!)
+            if raw_roic > 0.0:
+                m["roic_raw_unadjusted"] = raw_roic
+                m["roic_proxy"] = round(min(raw_roic / 2.2, 0.135), 3)
 
             # Book-anchored normalized P/E floor: Normalized P/E >= P/B / 0.135
             book_norm_pe = min(18.5, pb / 0.135) if pb > 0 else 14.5
@@ -514,21 +535,21 @@ def build_point_in_time_ttm_eps_matrix(
             s = pd.Series(q_raw, dtype=float)
             s.index = pd.to_datetime(s.index).tz_localize(None) + pd.Timedelta(days=reporting_lag_days)
             s = s.sort_index()
+            # Deduplicate dates BEFORE rolling sum so duplicate filings never double-count a quarter
+            s = s[~s.index.duplicated(keep="last")]
             ttm_s = s.rolling(4, min_periods=1).sum() * (4.0 / np.minimum(4.0, np.arange(1, len(s) + 1)))
-            ttm_s = ttm_s[~ttm_s.index.duplicated(keep="last")]
 
-            min_5y_ttm = ttm_s.rolling(20, min_periods=4).min()
+            # min_periods=1 prevents false disqualification during a ticker's first 3 reported quarters
+            min_5y_ttm = ttm_s.rolling(20, min_periods=1).min()
             if profile == "INSURANCE_OR_BANK" and not allow_legacy_lookahead:
-                # For balance-sheet insurers/banks, any negative reported quarter in trailing 5Y
-                # or negative TTM window flags underwriting/catastrophe/mark-to-market loss cycle
-                min_5y_q = s[~s.index.duplicated(keep="last")].rolling(20, min_periods=4).min()
+                min_5y_q = s.rolling(20, min_periods=1).min()
                 prof_s = ((min_5y_ttm > 0.0) & (min_5y_q > 0.0)).astype(float)
             else:
                 prof_s = (min_5y_ttm > 0.0).astype(float)
             full_cycle_profitable_df[t] = prof_s.reindex(eval_dates, method="ffill").fillna(1.0).astype(bool)
 
             if use_cyclically_adjusted_ey and not allow_legacy_lookahead:
-                med_5y_ttm = ttm_s.rolling(20, min_periods=4).median()
+                med_5y_ttm = ttm_s.rolling(20, min_periods=1).median()
                 eff_eps_s = np.minimum(ttm_s, 0.50 * ttm_s + 0.50 * med_5y_ttm)
             else:
                 eff_eps_s = ttm_s
@@ -544,6 +565,7 @@ def build_point_in_time_ttm_eps_matrix(
 
     prices_at_eval = close_df.reindex(eval_dates, method="ffill")
 
+    has_nd = False
     if allow_legacy_lookahead:
         last_date = close_df.index[-1]
         years_ago_vec = (last_date - eval_dates).days / 365.25
@@ -570,7 +592,9 @@ def build_point_in_time_ttm_eps_matrix(
             base_pe = float(meta.get("pe", 20.0))
             safe_pe = base_pe if base_pe > 0 else 20.0
             causal_eps = trailing_3y_mean_price[t] / safe_pe
-            mask = ttm_eps_df[t].isna() | (ttm_eps_df[t] <= 0)
+            # Fill ONLY genuinely missing EPS dates; preserve negative reported EPS so losing firms
+            # don't receive bogus positive synthetic EPS that pollutes cross-sectional Z-scores!
+            mask = ttm_eps_df[t].isna()
             ttm_eps_df.loc[mask, t] = causal_eps.loc[mask]
             if use_cyclically_adjusted_ey and profile in {"INSURANCE_OR_BANK", "OTHER_FINANCIAL", "COMMODITY_CYCLICAL"}:
                 # Cap point-in-time EPS by Book-Anchored Normalized P/E ceiling
@@ -830,6 +854,7 @@ def compute_vectorized_munger_scores(
     )
     ey_df = (ttm_eps_df / prices_eval).where(active_mask, np.nan)
 
+    has_nd = False
     if allow_legacy_lookahead:
         sales_vec = pd.Series({t: float(fund_dict.get(t, {}).get("sales5y", 10.0)) for t in tickers})
         roic_vec = pd.Series({t: float(fund_dict.get(t, {}).get("roic_proxy", 0.15)) for t in tickers})
@@ -844,11 +869,23 @@ def compute_vectorized_munger_scores(
 
         sales_prior = pd.Series({t: float(eff_fund_dict.get(t, {}).get("sales5y", 10.0)) for t in tickers})
         roic_prior = pd.Series({t: float(eff_fund_dict.get(t, {}).get("roic_proxy", 0.15)) for t in tickers})
-        de_prior = pd.Series({t: float(eff_fund_dict.get(t, {}).get("de", 50.0)) for t in tickers})
+        # Wire Net Debt / EBITDA as Pillar 4 (falling back to D/E / 100 only for legacy fixtures lacking it)
+        has_nd = any("net_debt_to_ebitda" in eff_fund_dict.get(t, {}) for t in tickers)
+        if has_nd:
+            solv_prior = pd.Series({
+                t: float(eff_fund_dict.get(t, {}).get("net_debt_to_ebitda", float(eff_fund_dict.get(t, {}).get("de", 50.0)) / 100.0))
+                for t in tickers
+            })
+        else:
+            solv_prior = pd.Series({t: float(eff_fund_dict.get(t, {}).get("de", 50.0)) for t in tickers})
 
         sales_df = (0.5 * ann_g_5y.fillna(0.0).add(sales_prior, axis=1)).where(active_mask, np.nan)
         roic_df = (roic_prior / (1.0 + vol_1y.fillna(0.25))).where(active_mask, np.nan)
-        de_df = (de_prior * (1.0 + vol_1y.fillna(0.25))).where(active_mask, np.nan)
+        # Keep Net Debt / EBITDA un-distorted by price volatility when present; negative net cash stays negative
+        if has_nd:
+            de_df = pd.DataFrame(np.tile(solv_prior.values, (len(eval_dates), 1)), index=eval_dates, columns=tickers).where(active_mask, np.nan)
+        else:
+            de_df = (solv_prior * (1.0 + vol_1y.fillna(0.25))).where(active_mask, np.nan)
 
     de_inv_df = -de_df
 
@@ -875,11 +912,13 @@ def compute_vectorized_munger_scores(
             * _positive_z_mult(de_inv_df)
         ).where(active_mask, np.nan)
 
+    solv_cap_mask = (de_df <= 2.5) if (not allow_legacy_lookahead and has_nd) else pd.DataFrame(True, index=eval_dates, columns=tickers)
     above_med_df = (
         sales_df.ge(sales_df.median(axis=1), axis=0)
         & roic_df.ge(roic_df.median(axis=1), axis=0)
         & ey_df.ge(ey_df.median(axis=1), axis=0)
         & de_inv_df.ge(de_inv_df.median(axis=1), axis=0)
+        & solv_cap_mask
     ) & active_mask
 
     if enforce_full_cycle_profitability and not allow_legacy_lookahead:
@@ -969,8 +1008,14 @@ def run_portfolio_simulation(
             if config.max_hold_days is not None and days_held >= config.max_hold_days:
                 should_sell = True
             elif days_held >= config.min_hold_days:
-                if config.m_sell_threshold is not None and (np.isnan(t_score) or t_score < config.m_sell_threshold):
-                    should_sell = True
+                if config.m_sell_threshold is not None:
+                    # Because multiplicative (1 + max(0, Z)) has mathematical floor 1.0,
+                    # a threshold <= 1.0 must trigger at parity (<= 1.0) rather than unreachable < 1.0!
+                    if config.m_sell_threshold <= 1.0:
+                        if np.isnan(t_score) or t_score <= 1.0 + 1e-9:
+                            should_sell = True
+                    elif np.isnan(t_score) or t_score < config.m_sell_threshold:
+                        should_sell = True
                 if config.require_above_median and not is_above_med:
                     should_sell = True
 
@@ -1101,6 +1146,8 @@ def implied_vol_with_skew(
 
 def bsm_call(S: float, K: float, T: float, r: float, sigma: float, q: float = 0.01) -> Dict[str, float]:
     """Closed-form Black-Scholes-Merton European Call price and Greeks."""
+    if S <= 0.0 or K <= 0.0:
+        return {"price": 0.0, "delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0}
     if T <= 0.0 or sigma <= 0.0:
         intrinsic = max(0.0, S - K)
         return {
@@ -1242,8 +1289,13 @@ def compute_two_tier_sma_status(price_series: pd.Series, buffer_ratio: float = 1
         }
 
     spot = float(s.iloc[-1])
-    if isinstance(s.index, pd.DatetimeIndex) and len(s) > 400:
-        s_w = s.resample("W-FRI").last().dropna()
+    if isinstance(s.index, pd.DatetimeIndex) and len(s) >= 2:
+        med_spacing = s.index.to_series().diff().dropna().median()
+        if pd.notna(med_spacing) and med_spacing <= pd.Timedelta(days=3):
+            # Daily (or intraday) bars: ALWAYS resample to weekly regardless of history length!
+            s_w = s.resample("W-FRI").last().dropna()
+        else:
+            s_w = s
     else:
         s_w = s
 
@@ -2228,7 +2280,12 @@ def _is_cash_or_sweep(clean_sym: str, desc_upper: str) -> bool:
 
 
 def _classify_holding_asset_type(clean_sym: str, desc_upper: str) -> str:
-    """Returns 'EQUITY', 'FIXED_INCOME_CD', 'RETIREMENT_TRUST', or 'INDEX_ETF'."""
+    """Returns 'EQUITY', 'OPTION', 'FIXED_INCOME_CD', 'RETIREMENT_TRUST', or 'INDEX_ETF'."""
+    import re as _re
+    if _re.match(r"^-?[A-Z]{1,6}\d{6}[CP]\d+(?:\.\d+)?$", clean_sym):
+        return "OPTION"
+    if any(tok in desc_upper for tok in (" CALL ", " PUT ")) and _re.search(r"\b20\d{2}\b", desc_upper):
+        return "OPTION"
     is_cusip = len(clean_sym) == 9 and any(c.isdigit() for c in clean_sym)
     if is_cusip:
         if any(k in desc_upper for k in (" CD ", "CERT OF DEP", "TREAS", "BOND", "NOTE", "%")):
@@ -2239,6 +2296,25 @@ def _classify_holding_asset_type(clean_sym: str, desc_upper: str) -> str:
     if clean_sym in BROAD_INDEX_ETF_SYMBOLS or any(k in desc_upper for k in (" ETF", "ISHARES", "VANGUARD", "SPDR", "INVESCO QQQ", "INDEX FD")):
         return "INDEX_ETF"
     return "EQUITY"
+
+
+def _is_irs_long_term_holding(acq_dt, eval_dt) -> tuple[bool, int]:
+    """Exact IRS IRC §1222(3) holding-period rule (> 1 full calendar year).
+
+    Returns `(is_ltcg, days_to_ltcg)` where `days_to_ltcg` is days until first
+    LTCG-eligible date (`anniversary + 1 day`).
+    """
+    from datetime import date as _date, timedelta as _td
+    a = acq_dt.date() if hasattr(acq_dt, "date") else acq_dt
+    e = eval_dt.date() if hasattr(eval_dt, "date") else eval_dt
+    try:
+        anniv = a.replace(year=a.year + 1)
+    except ValueError:
+        anniv = _date(a.year + 1, 2, 28)
+    first_ltcg = anniv + _td(days=1)
+    if e >= first_ltcg:
+        return True, 0
+    return False, max(1, (first_ltcg - e).days)
 
 
 def _is_tax_advantaged_account(acc_name: str) -> bool:
@@ -2255,6 +2331,7 @@ def parse_fidelity_positions_csv(
     eval_date: Optional[pd.Timestamp | str] = None,
     munger_scores: Optional[Dict[str, float] | pd.Series] = None,
     immunized_flags: Optional[Dict[str, bool] | pd.Series] = None,
+    coi_excluded: Optional[set[str]] = None,
 ) -> pd.DataFrame:
     """
     Parses an exported Fidelity Portfolio_Positions_*.csv file (supporting both
@@ -2377,20 +2454,32 @@ def parse_fidelity_positions_csv(
         account_label = acc_name if acc_name else (acc_num if acc_num else "Default")
         is_tax_advantaged = _is_tax_advantaged_account(account_label)
 
-        # Date acquired
+        # Date acquired — FAIL-CLOSED when absent (standard Fidelity Positions CSV omits Date Acquired)
         date_str = str(r_low.get("date acquired") or r_low.get("acquisition date") or "").strip()
+        acq_date = None
         if date_str and date_str.lower() not in ("--", "n/a", "pending", "none", ""):
             try:
-                acq_date = pd.to_datetime(date_str)
-                days_held = max(0, (dt_eval.date() - acq_date.date()).days)
+                parsed_dt = pd.to_datetime(date_str)
+                if pd.notna(parsed_dt):
+                    acq_date = parsed_dt
             except Exception:
-                days_held = 365
-        else:
-            days_held = 365
+                acq_date = None
 
-        is_ltcg = True if is_tax_advantaged else (days_held >= 365)
-        days_to_ltcg = 0 if is_tax_advantaged else max(0, 365 - days_held)
-        ltcg_status = "TAX-EXEMPT" if is_tax_advantaged else ("LTCG" if is_ltcg else "STCG")
+        if is_tax_advantaged:
+            days_held = max(0, (dt_eval.date() - acq_date.date()).days) if acq_date is not None else None
+            is_ltcg = True
+            days_to_ltcg = 0
+            ltcg_status = "TAX-EXEMPT"
+        elif acq_date is not None:
+            days_held = max(0, (dt_eval.date() - acq_date.date()).days)
+            is_ltcg, days_to_ltcg = _is_irs_long_term_holding(acq_date, dt_eval)
+            ltcg_status = "LTCG" if is_ltcg else "STCG"
+        else:
+            # Never assume 365d/LTCG when Date Acquired is absent!
+            days_held = None
+            is_ltcg = False
+            days_to_ltcg = None
+            ltcg_status = "UNKNOWN"
 
         # Overlay live price
         live_price = 0.0
@@ -2413,58 +2502,68 @@ def parse_fidelity_positions_csv(
             is_ltcg = True
             days_to_ltcg = 0
             ltcg_status = "TAX-EXEMPT"
-        if asset_type == "FIXED_INCOME_CD" and csv_cur_val > 0.0:
+        if asset_type in ("FIXED_INCOME_CD", "OPTION") and csv_cur_val > 0.0:
             live_val = csv_cur_val
-            live_price = csv_cur_val / shares
+            live_price = csv_cur_val / shares if shares > 0 else live_price
         else:
             live_val = shares * live_price if live_price > 0.0 else csv_cur_val
 
         unrealized_gain = live_val - csv_cost_basis
         gain_pct = (unrealized_gain / csv_cost_basis * 100.0) if csv_cost_basis > 0 else 0.0
 
-        # Munger Factor score & hurdle
+        # Munger Factor score & hurdle (guard against NaN Series values)
         m_score = 0.0
         passed_hurdle = False
         if munger_scores is not None:
-            if isinstance(munger_scores, dict):
-                m_score = float(munger_scores.get(clean_sym, 0.0))
-            elif hasattr(munger_scores, "get"):
-                m_score = float(munger_scores.get(clean_sym, 0.0))
+            raw_ms = munger_scores.get(clean_sym, 0.0) if (isinstance(munger_scores, dict) or hasattr(munger_scores, "get")) else 0.0
+            m_score = float(raw_ms) if pd.notna(raw_ms) else 0.0
 
         if immunized_flags is not None:
-            if isinstance(immunized_flags, dict):
-                passed_hurdle = bool(immunized_flags.get(clean_sym, False))
-            elif hasattr(immunized_flags, "get"):
+            if isinstance(immunized_flags, dict) or hasattr(immunized_flags, "get"):
                 passed_hurdle = bool(immunized_flags.get(clean_sym, False))
         else:
             passed_hurdle = m_score >= 2.0
 
-        # Action directives by asset class & tax regime
+        is_coi_held = bool(coi_excluded and clean_sym in coi_excluded)
+
+        # Action directives by asset class, COI status & tax regime
         if asset_type == "FIXED_INCOME_CD":
             action = "HOLD (FIXED INCOME / CD)"
             rationale = f"Fixed-income certificate/bond ({desc_raw[:42]}). Hold to maturity; exempt from single-stock hurdle."
+        elif asset_type == "OPTION":
+            action = "HOLD (OPTION POSITION)"
+            rationale = f"Derivative option contract ({desc_raw[:42]}). Manage via options desk; exempt from equity hurdle."
         elif asset_type == "RETIREMENT_TRUST":
             action = "HOLD (PLAN / TARGET DATE)"
             rationale = f"Plan trust / target-date allocation ({desc_raw[:42]}). Core plan holding; exempt from single-stock hurdle."
         elif asset_type == "INDEX_ETF":
             action = "HOLD (INDEX ETF)"
             rationale = f"Broad index ETF allocation ({desc_raw[:42] or clean_sym}). Diversified core sleeve; exempt from single-stock hurdle."
+        elif is_coi_held:
+            action = "HOLD / COI REVIEW"
+            rationale = f"Ticker '{clean_sym}' is on the COI exclusion list. Verify compliance policy manually before trading."
         elif m_score >= 2.0 and passed_hurdle:
             action = "STRONG HOLD / ADD"
             rationale = f"Tier-1 Compounder (M={m_score:.2f}). Intact compounding moat; add on pullbacks."
+        elif m_score >= 1.35 and passed_hurdle:
+            action = "HOLD (MOAT INTACT)"
+            rationale = f"Existing compounder (M={m_score:.2f} >= 1.35 hold floor). Retain and defer taxes; do not churn."
         elif is_tax_advantaged:
             action = "SELL (MOC)"
             rationale = f"Tax-advantaged account ({account_label}): zero capital-gains tax friction. Sub-hurdle score (M={m_score:.2f}); reallocate to Strike Zone."
         else:
-            if not is_ltcg and unrealized_gain > 0:
+            if unrealized_gain <= 0:
+                action = "SELL (MOC)"
+                rationale = f"Immediate tax-loss harvest. Sub-hurdle score (M={m_score:.2f}). Realize ${abs(unrealized_gain):,.0f} loss to offset gains (verify 30d wash-sale window)."
+            elif ltcg_status == "UNKNOWN":
+                action = "HOLD / VERIFY TAX LOTS"
+                rationale = f"Sub-hurdle score (M={m_score:.2f}) with ${unrealized_gain:,.0f} unrealized gain, but CSV lacks Date Acquired. Verify >1yr LTCG tax-lot dates in Fidelity before selling."
+            elif not is_ltcg:
                 action = f"HOLD FOR TAX DEFERRAL ({days_to_ltcg}d to LTCG)"
-                rationale = f"Sub-hurdle score (M={m_score:.2f}). Defer exit {days_to_ltcg} days to avoid ordinary income tax rate on ${unrealized_gain:,.0f} gain."
+                rationale = f"Sub-hurdle score (M={m_score:.2f}). Defer exit {days_to_ltcg} days (IRC §1222(3)) to avoid ordinary income tax rate on ${unrealized_gain:,.0f} gain."
             else:
                 action = "SELL (MOC)"
-                if unrealized_gain <= 0:
-                    rationale = f"Immediate tax-loss harvest. Sub-hurdle score (M={m_score:.2f}). Realize ${abs(unrealized_gain):,.0f} loss to offset gains; redeploy."
-                else:
-                    rationale = f"Sub-hurdle score (M={m_score:.2f}). Position is LTCG ({days_held}d held). Reallocate capital to Strike Zone."
+                rationale = f"Sub-hurdle score (M={m_score:.2f}). Position is LTCG ({days_held}d held, >1yr). Reallocate capital to Strike Zone."
 
         rows.append({
             "Account": account_label,

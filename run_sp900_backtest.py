@@ -13,10 +13,10 @@ Comprehensive Multi-Decade (25.8-Year) Causal Portfolio Simulation:
 import argparse
 import json
 import lzma
+import os
 import pickle
 import shutil
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -164,6 +164,10 @@ def run_sp900_backtest(start_year: int = 2001):
     bench_dd = (bench_nav / bench_nav.cummax()) - 1.0
     bench_mdd = float(bench_dd.min())
 
+    def _downside_semidev_ann(ret_s: pd.Series, mar_monthly: float = 0.030 / 12.0) -> float:
+        diff = np.minimum(0.0, ret_s.to_numpy(dtype=float) - mar_monthly)
+        return float(np.sqrt(np.mean(diff ** 2)) * np.sqrt(12.0)) if len(diff) > 0 else 0.0
+
     # Strategy 900 Metrics
     nav_900 = res_900["nav_post"]
     ret_900_s = nav_900.pct_change().dropna()
@@ -173,7 +177,7 @@ def run_sp900_backtest(start_year: int = 2001):
     dd_900 = (nav_900 / nav_900.cummax()) - 1.0
     mdd_900 = float(dd_900.min())
     sharpe_900 = (cagr_900 - 0.030) / vol_900 if vol_900 > 0 else 0.0
-    downside_900 = ret_900_s[ret_900_s < 0].std() * np.sqrt(12)
+    downside_900 = _downside_semidev_ann(ret_900_s)
     sortino_900 = (cagr_900 - 0.030) / downside_900 if downside_900 > 0 else 0.0
     calmar_900 = abs(cagr_900 / mdd_900) if mdd_900 != 0 else 0.0
     alpha_900 = cagr_900 - bench_cagr
@@ -188,11 +192,18 @@ def run_sp900_backtest(start_year: int = 2001):
     dd_500 = (nav_500 / nav_500.cummax()) - 1.0
     mdd_500 = float(dd_500.min())
     sharpe_500 = (cagr_500 - 0.030) / vol_500 if vol_500 > 0 else 0.0
-    downside_500 = ret_500_s[ret_500_s < 0].std() * np.sqrt(12)
+    downside_500 = _downside_semidev_ann(ret_500_s)
     sortino_500 = (cagr_500 - 0.030) / downside_500 if downside_500 > 0 else 0.0
     calmar_500 = abs(cagr_500 / mdd_500) if mdd_500 != 0 else 0.0
     alpha_500 = cagr_500 - bench_cagr
     win_rate_500 = float((ret_500_s > bench_ret_series).mean() * 100.0)
+
+    bench_sharpe = (bench_cagr - 0.030) / bench_vol if bench_vol > 0 else 0.0
+    bench_downside = _downside_semidev_ann(bench_ret_series)
+    bench_sortino = (bench_cagr - 0.030) / bench_downside if bench_downside > 0 else 0.0
+    bench_calmar = abs(bench_cagr / bench_mdd) if bench_mdd != 0 else 0.0
+    delist_900 = int(res_900.get("delisting_events", 0))
+    delist_500 = int(res_500.get("delisting_events", 0))
 
     print("\n" + "=" * 96)
     print(f" QUANTITATIVE PERFORMANCE SUMMARY ({start_year}-2026)")
@@ -203,13 +214,13 @@ def run_sp900_backtest(start_year: int = 2001):
         ("Compound Annual Growth Rate (CAGR)", f"{cagr_900 * 100:.2f}%", f"{cagr_500 * 100:.2f}%", f"{bench_cagr * 100:.2f}%"),
         ("Annualized Alpha vs S&P 500", f"{alpha_900 * 100:+.2f}%", f"{alpha_500 * 100:+.2f}%", "Baseline (0.0%)"),
         ("Annualized Volatility (Std Dev)", f"{vol_900 * 100:.2f}%", f"{vol_500 * 100:.2f}%", f"{bench_vol * 100:.2f}%"),
-        ("Sharpe Ratio (Rf=3.0%)", f"{sharpe_900:.2f}", f"{sharpe_500:.2f}", f"{(bench_cagr - 0.030) / bench_vol:.2f}"),
-        ("Sortino Ratio", f"{sortino_900:.2f}", f"{sortino_500:.2f}", f"{(bench_cagr - 0.030) / (bench_ret_series[bench_ret_series < 0].std() * np.sqrt(12)):.2f}"),
+        ("Sharpe Ratio (Rf=3.0%)", f"{sharpe_900:.2f}", f"{sharpe_500:.2f}", f"{bench_sharpe:.2f}"),
+        ("Sortino Ratio (Downside Semi-Dev)", f"{sortino_900:.2f}", f"{sortino_500:.2f}", f"{bench_sortino:.2f}"),
         ("Maximum Drawdown (Peak-to-Trough)", f"{mdd_900 * 100:.2f}%", f"{mdd_500 * 100:.2f}%", f"{bench_mdd * 100:.2f}%"),
-        ("Calmar Ratio (CAGR / |MDD|)", f"{calmar_900:.2f}", f"{calmar_500:.2f}", f"{abs(bench_cagr / bench_mdd):.2f}"),
+        ("Calmar Ratio (CAGR / |MDD|)", f"{calmar_900:.2f}", f"{calmar_500:.2f}", f"{bench_calmar:.2f}"),
         ("Win Rate vs Benchmark (% Months Outperformed)", f"{win_rate_900:.1f}%", f"{win_rate_500:.1f}%", "N/A"),
         ("Total Completed Trades", f"{res_900['trade_count']}", f"{res_500['trade_count']}", "Buy & Hold"),
-        ("Delisting Survival Rate", "100.0% (0 delistings)", "100.0% (0 delistings)", "100.0%"),
+        ("Observed Delisting Events (Cache)", f"{delist_900} events", f"{delist_500} events", "Index"),
     ]
 
     header = f"{'Metric':<42} | {'S&P 900 (Large+Mid)':<22} | {'S&P 500 (Large Only)':<22} | {'S&P 500 Benchmark':<20}"
@@ -321,12 +332,14 @@ def run_sp900_backtest(start_year: int = 2001):
     plt.close()
     print(f"  -> Saved chart to: {chart_path}")
 
-    # Copy to artifact dir
-    artifact_dir = Path("./docs/figures")
-    if artifact_dir.exists():
-        target_art = artifact_dir / "sp900_backtest_2001_2026.png"
-        shutil.copy(chart_path, target_art)
-        print(f"  -> Copied chart to artifact: {target_art}")
+    # Copy to optional artifact dir if provided via environment variable
+    env_art_dir = os.environ.get("MUNGER_ARTIFACT_DIR", "").strip()
+    if env_art_dir:
+        artifact_dir = Path(env_art_dir)
+        if artifact_dir.exists():
+            target_art = artifact_dir / "sp900_backtest_2001_2026.png"
+            shutil.copy(chart_path, target_art)
+            print(f"  -> Copied chart to artifact: {target_art}")
 
     # Save JSON summary
     summary_data = {

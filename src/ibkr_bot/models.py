@@ -124,9 +124,12 @@ class OrderIntent:
             for l in self.legs
         )
         lot_key = self.lot_id or self.linked_tlh_lot_id or ""
+        # For XSP_CLOSE_CREDIT_SPREAD, include remaining quantity so a partial fill
+        # (e.g., 1 of 2 contracts filled) never deadlocks closing the remaining contract same-day.
+        qty_key = str(self.quantity) if self.intent_type == IntentType.XSP_CLOSE_CREDIT_SPREAD else ""
         raw = (
             f"{self.trade_date.isoformat()}|{self.account_id}|{self.intent_type.value}|"
-            f"{self.symbol.upper()}|{self.action}|{leg_sig}|{self.spread_id or ''}|{lot_key}"
+            f"{self.symbol.upper()}|{self.action}|{leg_sig}|{self.spread_id or ''}|{lot_key}|{qty_key}"
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 

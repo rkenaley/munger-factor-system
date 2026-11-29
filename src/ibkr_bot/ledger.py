@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .config import AccountType
 from .models import ExecutionResult, OpenSpreadPosition, OrderIntent, TaxLot, is_irs_long_term
@@ -38,9 +40,32 @@ class StateLedger:
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._closed = False
+        self._in_atomic_tx = False
         self._init_schema()
+
+    @contextmanager
+    def atomic_transaction(self) -> Iterator[None]:
+        """Executes multiple ledger updates inside one atomic BEGIN IMMEDIATE transaction."""
+        if self._in_atomic_tx:
+            yield
+            return
+        self._in_atomic_tx = True
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        finally:
+            self._in_atomic_tx = False
+
+    def _maybe_commit(self, commit: bool = True) -> None:
+        if commit and not self._in_atomic_tx:
+            self._conn.commit()
 
     def __enter__(self) -> "StateLedger":
         return self
@@ -135,7 +160,7 @@ class StateLedger:
                 status TEXT NOT NULL DEFAULT 'OPEN',
                 closed_at TEXT,
                 realized_pnl REAL,
-                PRIMARY KEY (mode, spread_id)
+                PRIMARY KEY (mode, account_id, spread_id)
             );
 
             CREATE TABLE IF NOT EXISTS wash_sale_blocks (
@@ -222,16 +247,26 @@ class StateLedger:
         ).fetchone()
         if row is None:
             return False
-        # Block duplicates if active, filled, or partially filled!
+        # Block duplicates if active, filled, partially filled, or unconfirmed live/error!
         if int(row["filled_qty"] or 0) > 0:
             return True
-        return str(row["status"]) in {"RESERVED", "SUBMITTED", "FILLED", "PARTIALLY_FILLED", "SIMULATED"}
+        return str(row["status"]) in {
+            "RESERVED",
+            "SUBMITTED",
+            "FILLED",
+            "PARTIALLY_FILLED",
+            "SIMULATED",
+            "UNKNOWN_LIVE",
+            "SIGN_ANOMALY_FILLED",
+            "ERROR",
+        }
 
     def reserve_order(self, intent: OrderIntent) -> bool:
         """
-        Critic #2 Fix #7: Atomically reserves an order slot by (mode, idempotency_key).
-        Allows safe retry when a prior attempt ended in CANCELLED/REJECTED/ERROR/INACTIVE
-        with `filled_qty == 0` (preventing permanent stop-loss deadlocks!).
+        Atomically reserves an order slot by (mode, idempotency_key).
+        Allows safe retry ONLY when a prior attempt ended in a confirmed non-live
+        terminal state (`CANCELLED`, `REJECTED`, `INACTIVE`) with `filled_qty == 0`.
+        NEVER unlocks retries on `UNKNOWN_LIVE` or `ERROR` (prevents duplicate live orders!).
         """
         now = _utc_now_iso()
         payload = {
@@ -262,7 +297,7 @@ class StateLedger:
                 quantity = excluded.quantity,
                 limit_price = excluded.limit_price,
                 payload_json = excluded.payload_json
-            WHERE orders.status IN ('CANCELLED', 'REJECTED', 'ERROR', 'INACTIVE')
+            WHERE orders.status IN ('CANCELLED', 'REJECTED', 'INACTIVE')
               AND orders.filled_qty = 0
             """,
             (
@@ -280,7 +315,7 @@ class StateLedger:
                 json.dumps(payload, default=str),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount == 1
 
     def finalize_order(self, intent: OrderIntent, result: ExecutionResult) -> None:
@@ -327,7 +362,7 @@ class StateLedger:
                     now,
                 ),
             )
-        self._conn.commit()
+        self._maybe_commit()
 
     # ------------------------------------------------------------------
     # Global Cross-Account 61-Day Wash-Sale Registry (Critic #2 Fix #8)
@@ -358,7 +393,7 @@ class StateLedger:
                 reason,
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def get_active_wash_sale_block(self, symbol: str, as_of: date) -> Optional[Dict[str, Any]]:
         """FORWARD 30-day check across ALL accounts in the current mode."""
@@ -416,7 +451,22 @@ class StateLedger:
                 "acquired_at": str(lot_row["acquired_at"]),
             }
 
-        fill_row = self._conn.execute(
+        # Exclude the originating BUY fill for `exclude_lot_id` so bot-purchased lots
+        # held >= tlh_min_hold_days (e.g., 7-30d) are NOT self-blocked by their own entry fill!
+        excl_acct: Optional[str] = None
+        excl_acq: Optional[str] = None
+        excl_qty: Optional[float] = None
+        if exclude_lot_id:
+            orig_lot = self._conn.execute(
+                "SELECT account_id, acquired_at, quantity FROM tax_lots WHERE mode = ? AND lot_id = ?",
+                (self.mode, exclude_lot_id),
+            ).fetchone()
+            if orig_lot is not None:
+                excl_acct = str(orig_lot["account_id"])
+                excl_acq = str(orig_lot["acquired_at"])
+                excl_qty = float(orig_lot["quantity"])
+
+        fill_rows = self._conn.execute(
             """
             SELECT account_id, trade_date, quantity
               FROM fills
@@ -426,11 +476,20 @@ class StateLedger:
                AND trade_date >= ?
                AND trade_date <= ?
              ORDER BY trade_date DESC
-             LIMIT 1
             """,
             (self.mode, sym, start_dt, end_dt),
-        ).fetchone()
-        if fill_row:
+        ).fetchall()
+        skipped_self_fill = False
+        for fill_row in fill_rows:
+            if (
+                not skipped_self_fill
+                and excl_acct is not None
+                and str(fill_row["account_id"]) == excl_acct
+                and str(fill_row["trade_date"]) == excl_acq
+                and abs(float(fill_row["quantity"]) - float(excl_qty or 0.0)) < 1e-6
+            ):
+                skipped_self_fill = True
+                continue
             return {
                 "source": "fills",
                 "account_id": str(fill_row["account_id"]),
@@ -462,7 +521,7 @@ class StateLedger:
                 lot.acquired_at.isoformat(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def close_tax_lot(
         self,
@@ -501,10 +560,10 @@ class StateLedger:
                 "UPDATE tax_lots SET quantity = ? WHERE mode = ? AND lot_id = ?",
                 (remaining, self.mode, lot_id),
             )
-            child_id = f"{lot_id}-PART-{close_date.isoformat()}-{int(qty_to_close)}"
+            child_id = f"{lot_id}-PART-{close_date.isoformat()}-{int(qty_to_close)}-{uuid.uuid4().hex[:6]}"
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO tax_lots (
+                INSERT INTO tax_lots (
                     mode, lot_id, account_id, account_type, symbol, quantity,
                     cost_basis_per_share, acquired_at, closed_at, close_price, realized_pnl, is_long_term
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -533,9 +592,8 @@ class StateLedger:
                 """,
                 (close_date.isoformat(), float(close_price), float(pnl), is_lt, self.mode, lot_id),
             )
-        self._conn.commit()
 
-        # Automatically arm global cross-account wash-sale lock if Taxable lot closed at a loss!
+        # Automatically arm global cross-account wash-sale lock atomically if Taxable lot closed at a loss!
         if str(row["account_type"]) == AccountType.TAXABLE.value and pnl < 0.0:
             self.record_wash_sale_block(
                 symbol=str(row["symbol"]),
@@ -544,6 +602,7 @@ class StateLedger:
                 realized_loss_usd=abs(pnl),
                 window_days=wash_window_days,
             )
+        self._maybe_commit()
         return pnl
 
     def close_tax_lots_fifo(
@@ -636,7 +695,7 @@ class StateLedger:
                 spread.long_con_id,
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def close_spread(
         self,
@@ -645,14 +704,22 @@ class StateLedger:
         realized_pnl: float,
         closed_contracts: Optional[int] = None,
         terminal_status: str = "CLOSED",
+        account_id: Optional[str] = None,
     ) -> None:
-        """Handles both full closes and partial contract closes safely."""
-        row = self._conn.execute(
-            "SELECT contracts, max_loss_total FROM open_spreads WHERE mode = ? AND spread_id = ? AND status = 'OPEN'",
-            (self.mode, spread_id),
-        ).fetchone()
+        """Handles both full closes and partial contract closes safely (account-scoped)."""
+        if account_id:
+            row = self._conn.execute(
+                "SELECT account_id, contracts, max_loss_total FROM open_spreads WHERE mode = ? AND account_id = ? AND spread_id = ? AND status = 'OPEN'",
+                (self.mode, account_id, spread_id),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT account_id, contracts, max_loss_total FROM open_spreads WHERE mode = ? AND spread_id = ? AND status = 'OPEN'",
+                (self.mode, spread_id),
+            ).fetchone()
         if not row:
             return
+        acct = str(row["account_id"])
         cur_c = int(row["contracts"])
         if closed_contracts is not None and 0 < closed_contracts < cur_c:
             rem_c = cur_c - closed_contracts
@@ -661,20 +728,42 @@ class StateLedger:
                 """
                 UPDATE open_spreads
                    SET contracts = ?, max_loss_total = ?, realized_pnl = COALESCE(realized_pnl, 0.0) + ?
-                 WHERE mode = ? AND spread_id = ?
+                 WHERE mode = ? AND account_id = ? AND spread_id = ?
                 """,
-                (rem_c, new_ml, float(realized_pnl), self.mode, spread_id),
+                (rem_c, new_ml, float(realized_pnl), self.mode, acct, spread_id),
             )
         else:
             self._conn.execute(
                 """
                 UPDATE open_spreads
                    SET status = ?, closed_at = ?, realized_pnl = COALESCE(realized_pnl, 0.0) + ?
-                 WHERE mode = ? AND spread_id = ?
+                 WHERE mode = ? AND account_id = ? AND spread_id = ?
                 """,
-                (terminal_status, close_date.isoformat(), float(realized_pnl), self.mode, spread_id),
+                (terminal_status, close_date.isoformat(), float(realized_pnl), self.mode, acct, spread_id),
             )
-        self._conn.commit()
+        self._maybe_commit()
+
+    def update_spread_contracts(
+        self,
+        spread_id: str,
+        account_id: str,
+        new_contracts: int,
+    ) -> None:
+        """Adjusts tracked contract count after verified partial manual close in TWS."""
+        row = self._conn.execute(
+            "SELECT contracts, max_loss_total FROM open_spreads WHERE mode = ? AND account_id = ? AND spread_id = ? AND status = 'OPEN'",
+            (self.mode, account_id, spread_id),
+        ).fetchone()
+        if not row:
+            return
+        cur_c = int(row["contracts"])
+        if 0 < new_contracts < cur_c:
+            new_ml = float(row["max_loss_total"]) * (new_contracts / float(cur_c))
+            self._conn.execute(
+                "UPDATE open_spreads SET contracts = ?, max_loss_total = ? WHERE mode = ? AND account_id = ? AND spread_id = ?",
+                (int(new_contracts), new_ml, self.mode, account_id, spread_id),
+            )
+            self._maybe_commit()
 
     def get_open_spreads(self, account_id: str) -> List[OpenSpreadPosition]:
         rows = self._conn.execute(
@@ -734,12 +823,18 @@ class StateLedger:
         """Critic #2 Fix #24: Preserves intraday high-water mark on repeated same-day runs."""
         existing = self._conn.execute(
             """
-            SELECT hwm_intraday_usd FROM daily_nav
+            SELECT hwm_intraday_usd, net_cash_flow_usd FROM daily_nav
              WHERE trade_date = ? AND account_id = ? AND mode = ?
             """,
             (trade_date.isoformat(), account_id, self.mode),
         ).fetchone()
         hwm = max(float(nav_usd), float(existing["hwm_intraday_usd"])) if existing else float(nav_usd)
+        # Preserve manually recorded net_cash_flow_usd if caller passed 0.0 on repeat same-day run
+        eff_cf = (
+            float(existing["net_cash_flow_usd"])
+            if (existing is not None and abs(float(net_cash_flow_usd)) < 1e-9)
+            else float(net_cash_flow_usd)
+        )
         self._conn.execute(
             """
             INSERT OR REPLACE INTO daily_nav (
@@ -755,13 +850,13 @@ class StateLedger:
                 hwm,
                 float(cash_usd),
                 float(options_risk_usd),
-                float(net_cash_flow_usd),
+                eff_cf,
                 vix,
                 vrp_pts,
                 _utc_now_iso(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def get_rolling_drawdowns(
         self, account_id: str, current_nav: float, as_of: date

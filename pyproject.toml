@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "munger-factor-system"
-version = "2.3.0"
-description = "Audited, Vectorized, Zero-Lookahead Quantitative Munger Factor System & Fidelity Control Center"
+version = "2.4.0"
+description = "Audited, Vectorized Quantitative Munger Factor System, Fidelity Control Center & IBKR Dual-Tranche Bot"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -13,13 +13,12 @@ dependencies = [
     "numpy>=1.24.0",
     "pandas>=2.0.0",
     "matplotlib>=3.8.0",
-    "scipy>=1.10.0",
     "yfinance>=0.2.36",
     "edgartools>=5.0.0",
     "finvizfinance>=1.0.0",
     "requests>=2.31.0",
-    "beautifulsoup4>=4.12.0",
-    "openpyxl>=3.1.0",
+    "pydantic>=2.0.0",
+    "ib_async>=2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -28,11 +27,12 @@ dev = [
 ]
 
 [tool.setuptools]
-package-dir = {"" = ".", "fidelity_control" = "src/fidelity_control"}
-packages = ["fidelity_control"]
+package-dir = {"" = ".", "fidelity_control" = "src/fidelity_control", "ibkr_bot" = "src/ibkr_bot"}
+packages = ["fidelity_control", "ibkr_bot"]
 py-modules = [
     "munger_engine",
     "run_survivorship_free_backtest",
+    "run_sp900_backtest",
     "audit_buffett_and_survivorship",
     "scan_strike_zone",
     "reproduce_all",
@@ -48,6 +48,7 @@ pythonpath = [".", "src"]
 [project.scripts]
 munger-reproduce = "reproduce_all:main"
 munger-backtest = "run_survivorship_free_backtest:main"
-munger-scan = "scan_strike_zone:run_strike_zone_scan"
+munger-scan = "scan_strike_zone:main"
 munger-test = "test_causality_and_performance:main"
 fidelity-control = "fidelity_control.cli:main"
+ibkr-bot = "ibkr_bot.cli:main"

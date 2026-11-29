@@ -3323,14 +3323,15 @@
     "pe": 292.96,
     "pb": 40.52,
     "de": 171.6,
-    "sales5y": 165.5,
+    "sales5y": 21.57,
     "roic_proxy": 0.222,
     "fcf_margin": 0.171,
     "net_debt_to_ebitda": 0.23,
     "total_debt": 2815023104,
     "total_cash": 2716858880,
     "marketCap": 65576513536,
-    "ebitda": 418480000
+    "ebitda": 418480000,
+    "sales5y_raw_1q_spike": 165.5
   },
   "BSX": {
     "ticker": "BSX",
@@ -3408,14 +3409,15 @@
     "pe": 20.52,
     "pb": 1.24,
     "de": 98.0,
-    "sales5y": 88.3,
+    "sales5y": 13.49,
     "roic_proxy": 0.072,
     "fcf_margin": -0.071,
     "net_debt_to_ebitda": 5.21,
     "total_debt": 17061000192,
     "total_cash": 788000000,
     "marketCap": 19788269568,
-    "ebitda": 3126000128
+    "ebitda": 3126000128,
+    "sales5y_raw_1q_spike": 88.3
   },
   "BXP": {
     "ticker": "BXP",
@@ -5193,14 +5195,15 @@
     "pe": 39.82,
     "pb": 0.98,
     "de": 98.3,
-    "sales5y": 68.6,
+    "sales5y": 11.01,
     "roic_proxy": 0.024,
     "fcf_margin": 0.771,
     "net_debt_to_ebitda": 4.05,
     "total_debt": 23555809280,
     "total_cash": 5408962048,
     "marketCap": 22444931072,
-    "ebitda": 4482187776
+    "ebitda": 4482187776,
+    "sales5y_raw_1q_spike": 68.6
   },
   "GL": {
     "ticker": "GL",
@@ -7641,14 +7644,15 @@
     "pe": 9.96,
     "pb": 2.08,
     "de": 64.0,
-    "sales5y": 93.2,
+    "sales5y": 14.08,
     "roic_proxy": 0.215,
     "fcf_margin": -0.211,
     "net_debt_to_ebitda": 0.61,
     "total_debt": 9259886592,
     "total_cash": 7544584192,
     "marketCap": 21331666944,
-    "ebitda": 2824158976
+    "ebitda": 2824158976,
+    "sales5y_raw_1q_spike": 93.2
   },
   "SYF": {
     "ticker": "SYF",
@@ -8389,14 +8393,15 @@
     "pe": 112.11,
     "pb": 2.86,
     "de": 36.0,
-    "sales5y": 113.4,
+    "sales5y": 16.37,
     "roic_proxy": 0.019,
     "fcf_margin": -0.031,
     "net_debt_to_ebitda": 3.4,
     "total_debt": 5477000192,
     "total_cash": 539000000,
     "marketCap": 43479642112,
-    "ebitda": 1452048000
+    "ebitda": 1452048000,
+    "sales5y_raw_1q_spike": 113.4
   },
   "WEC": {
     "ticker": "WEC",
@@ -8661,14 +8666,15 @@
     "pe": 38.58,
     "pb": 5.98,
     "de": 44.7,
-    "sales5y": 101.2,
+    "sales5y": 15.01,
     "roic_proxy": 0.173,
     "fcf_margin": -0.111,
     "net_debt_to_ebitda": 1.51,
     "total_debt": 452084000,
     "total_cash": 13000,
     "marketCap": 6044107264,
-    "ebitda": 300056992
+    "ebitda": 300056992,
+    "sales5y_raw_1q_spike": 101.2
   },
   "ACI": {
     "ticker": "ACI",
@@ -8882,14 +8888,15 @@
     "pe": 17.45,
     "pb": 4.59,
     "de": 211.9,
-    "sales5y": 92.4,
+    "sales5y": 13.98,
     "roic_proxy": 0.283,
     "fcf_margin": 0.048,
     "net_debt_to_ebitda": 3.2,
     "total_debt": 4193999872,
     "total_cash": 399000000,
     "marketCap": 9064591360,
-    "ebitda": 1184999936
+    "ebitda": 1184999936,
+    "sales5y_raw_1q_spike": 92.4
   },
   "ALV": {
     "ticker": "ALV",
@@ -9103,14 +9110,15 @@
     "pe": 22.0,
     "pb": 18.07,
     "de": 296.0,
-    "sales5y": 171.0,
+    "sales5y": 22.07,
     "roic_proxy": -0.552,
     "fcf_margin": -0.073,
     "net_debt_to_ebitda": -0.5,
     "total_debt": 1379405056,
     "total_cash": 1597859968,
     "marketCap": 8420178432,
-    "ebitda": -200635008
+    "ebitda": -200635008,
+    "sales5y_raw_1q_spike": 171.0
   },
   "ASB": {
     "ticker": "ASB",
@@ -9375,14 +9383,15 @@
     "pe": 3.7,
     "pb": 0.41,
     "de": 178.4,
-    "sales5y": 86.7,
+    "sales5y": 13.3,
     "roic_proxy": 0.135,
     "fcf_margin": 2.908,
     "net_debt_to_ebitda": 1.35,
     "total_debt": 11800000512,
     "total_cash": 8871000064,
     "marketCap": 2697579776,
-    "ebitda": null
+    "ebitda": null,
+    "sales5y_raw_1q_spike": 86.7
   },
   "BILL": {
     "ticker": "BILL",
@@ -9749,14 +9758,15 @@
     "pe": 12.97,
     "pb": 1.5,
     "de": 6.9,
-    "sales5y": 125.9,
+    "sales5y": 17.7,
     "roic_proxy": 0.128,
     "fcf_margin": 0.251,
     "net_debt_to_ebitda": -0.21,
     "total_debt": 713155968,
     "total_cash": 1052273984,
     "marketCap": 15604052992,
-    "ebitda": 1629442048
+    "ebitda": 1629442048,
+    "sales5y_raw_1q_spike": 125.9
   },
   "CDP": {
     "ticker": "CDP",
@@ -9902,14 +9912,15 @@
     "pe": 10.24,
     "pb": 1.0,
     "de": 18.0,
-    "sales5y": 84.1,
+    "sales5y": 12.98,
     "roic_proxy": 0.103,
     "fcf_margin": 0.161,
     "net_debt_to_ebitda": 0.33,
     "total_debt": 1502800000,
     "total_cash": 611568000,
     "marketCap": 8320640000,
-    "ebitda": 2665147904
+    "ebitda": 2665147904,
+    "sales5y_raw_1q_spike": 84.1
   },
   "CHWY": {
     "ticker": "CHWY",
@@ -12503,14 +12514,15 @@
     "pe": 49.02,
     "pb": 3.6,
     "de": 41.4,
-    "sales5y": 119.7,
+    "sales5y": 17.05,
     "roic_proxy": -0.036,
     "fcf_margin": -1.04,
     "net_debt_to_ebitda": -11.58,
     "total_debt": 981616000,
     "total_cash": 1452638976,
     "marketCap": 7042136576,
-    "ebitda": 40676000
+    "ebitda": 40676000,
+    "sales5y_raw_1q_spike": 119.7
   },
   "MSA": {
     "ticker": "MSA",
@@ -13404,14 +13416,15 @@
     "pe": 13.23,
     "pb": 1.03,
     "de": 55.0,
-    "sales5y": 137.0,
+    "sales5y": 18.84,
     "roic_proxy": 0.076,
     "fcf_margin": 0.14,
     "net_debt_to_ebitda": 1.35,
     "total_debt": 11283000320,
     "total_cash": 7840999936,
     "marketCap": 14512858112,
-    "ebitda": null
+    "ebitda": null,
+    "sales5y_raw_1q_spike": 137.0
   },
   "POR": {
     "ticker": "POR",
@@ -13659,14 +13672,15 @@
     "pe": 26.69,
     "pb": 2.69,
     "de": 5.2,
-    "sales5y": 115.5,
+    "sales5y": 16.6,
     "roic_proxy": 0.136,
     "fcf_margin": -0.123,
     "net_debt_to_ebitda": 0.17,
     "total_debt": 395892000,
     "total_cash": 182468000,
     "marketCap": 20416872448,
-    "ebitda": 1274184960
+    "ebitda": 1274184960,
+    "sales5y_raw_1q_spike": 115.5
   },
   "RH": {
     "ticker": "RH",
@@ -13863,14 +13877,15 @@
     "pe": 40.51,
     "pb": 1.07,
     "de": 36.0,
-    "sales5y": 272.1,
+    "sales5y": 30.06,
     "roic_proxy": 0.02,
     "fcf_margin": 0.115,
     "net_debt_to_ebitda": 4.35,
     "total_debt": 1891550976,
     "total_cash": 411760000,
     "marketCap": 5576515072,
-    "ebitda": 340471008
+    "ebitda": 340471008,
+    "sales5y_raw_1q_spike": 272.1
   },
   "SAIA": {
     "ticker": "SAIA",
@@ -13914,14 +13929,15 @@
     "pe": 30.61,
     "pb": 3.58,
     "de": 88.2,
-    "sales5y": 69.7,
+    "sales5y": 11.16,
     "roic_proxy": 0.125,
     "fcf_margin": -0.017,
     "net_debt_to_ebitda": 0.67,
     "total_debt": 2432902912,
     "total_cash": 1853282048,
     "marketCap": 9172115456,
-    "ebitda": 865329984
+    "ebitda": 865329984,
+    "sales5y_raw_1q_spike": 69.7
   },
   "SARO": {
     "ticker": "SARO",
@@ -14101,14 +14117,15 @@
     "pe": 22.0,
     "pb": 13.1,
     "de": 129.4,
-    "sales5y": 126.5,
+    "sales5y": 17.76,
     "roic_proxy": 0.013,
     "fcf_margin": 0.053,
     "net_debt_to_ebitda": -12.97,
     "total_debt": 1326611968,
     "total_cash": 1921140992,
     "marketCap": 15169925120,
-    "ebitda": 45841000
+    "ebitda": 45841000,
+    "sales5y_raw_1q_spike": 126.5
   },
   "SLAB": {
     "ticker": "SLAB",
@@ -14373,14 +14390,15 @@
     "pe": 30.03,
     "pb": 9.42,
     "de": 24.2,
-    "sales5y": 90.1,
+    "sales5y": 13.71,
     "roic_proxy": 0.4,
     "fcf_margin": 0.102,
     "net_debt_to_ebitda": -0.18,
     "total_debt": 336815008,
     "total_cash": 464451008,
     "marketCap": 12749599744,
-    "ebitda": 714009984
+    "ebitda": 714009984,
+    "sales5y_raw_1q_spike": 90.1
   },
   "STWD": {
     "ticker": "STWD",
@@ -14560,14 +14578,15 @@
     "pe": 11.56,
     "pb": 10.62,
     "de": 584.1,
-    "sales5y": 111.2,
+    "sales5y": 16.13,
     "roic_proxy": -0.128,
     "fcf_margin": 0.337,
     "net_debt_to_ebitda": 16.05,
     "total_debt": 9573999616,
     "total_cash": 232000000,
     "marketCap": 16945224704,
-    "ebitda": 582000000
+    "ebitda": 582000000,
+    "sales5y_raw_1q_spike": 111.2
   },
   "TNL": {
     "ticker": "TNL",
@@ -14951,14 +14970,15 @@
     "pe": 53.88,
     "pb": 10.5,
     "de": 0.8,
-    "sales5y": 78.5,
+    "sales5y": 12.29,
     "roic_proxy": 0.235,
     "fcf_margin": 0.14,
     "net_debt_to_ebitda": -3.04,
     "total_debt": 7160000,
     "total_cash": 513136992,
     "marketCap": 9513893888,
-    "ebitda": 166310000
+    "ebitda": 166310000,
+    "sales5y_raw_1q_spike": 78.5
   },
   "VLY": {
     "ticker": "VLY",
@@ -15019,14 +15039,15 @@
     "pe": 22.0,
     "pb": 1.75,
     "de": 16.3,
-    "sales5y": 115.2,
+    "sales5y": 16.57,
     "roic_proxy": 0.011,
     "fcf_margin": 0.024,
     "net_debt_to_ebitda": 0.84,
     "total_debt": 1678000000,
     "total_cash": 77000000,
     "marketCap": 16530148352,
-    "ebitda": 1895000064
+    "ebitda": 1895000064,
+    "sales5y_raw_1q_spike": 115.2
   },
   "VNT": {
     "ticker": "VNT",

@@ -26,8 +26,33 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // --------------------------------------------------------------------------
-    // 2. TOAST NOTIFICATION UTILITY
+    // 2. HTML/URL/CSV ESCAPING & TOAST UTILITIES
     // --------------------------------------------------------------------------
+    function escapeHtml(val) {
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function safeHref(url) {
+        const raw = String(url || '').trim();
+        if (raw.startsWith('https://') || raw.startsWith('http://')) {
+            return escapeHtml(raw);
+        }
+        return '#';
+    }
+
+    function csvCell(val) {
+        let s = String(val ?? '');
+        if (/^[=+\-@\t\r]/.test(s)) {
+            s = "'" + s;
+        }
+        return `"${s.replace(/"/g, '""')}"`;
+    }
+
     function showToast(message, icon = "✅", duration = 3500) {
         const toast = document.getElementById('toast-notification');
         const msgEl = document.getElementById('toast-message');
@@ -352,6 +377,7 @@ document.addEventListener('DOMContentLoaded', () => {
             max_de: parseFloat(document.getElementById('slider-max-de').value),
             conjunctive: document.getElementById('chk-conjunctive').checked,
             value_trap_filter: document.getElementById('chk-value-trap').checked,
+            apply_anti_crest_guard: document.getElementById('chk-value-trap').checked,
             winsorize: document.getElementById('chk-value-trap').checked,
             enforce_full_cycle: document.getElementById('chk-value-trap').checked,
             use_cyclically_adjusted_ey: document.getElementById('chk-value-trap').checked,
@@ -505,14 +531,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const passDe = c.pillar_pass ? c.pillar_pass.de : ((c.nd_ebitda !== undefined ? c.nd_ebitda <= medNd : c.de <= 55.2) && (c.nd_ebitda !== undefined ? c.nd_ebitda <= sMaxDe : c.de <= sMaxDe));
 
             const passedCount = (passGrowth ? 1 : 0) + (passRoic ? 1 : 0) + (passPe ? 1 : 0) + (passDe ? 1 : 0);
-            const passAll = Boolean(c.all_med || passedCount === 4);
+            const passAll = Boolean(c.all_med !== undefined ? c.all_med : passedCount === 4);
 
             let all4Badge = '';
             if (passAll) {
                 all4Badge = `<span class="badge badge-pass-all" title="Passed all 4 factor hurdles simultaneously!">✅ 4/4 PASS</span>`;
             } else if (passedCount === 3) {
                 const missed = !passGrowth ? 'Growth' : (!passRoic ? 'ROIC' : (!passPe ? 'P/E' : 'Solvency'));
-                all4Badge = `<span class="badge badge-pass-partial" title="Passed 3 of 4 pillars (Missed: ${missed})">⚠️ 3/4 (${missed})</span>`;
+                all4Badge = `<span class="badge badge-pass-partial" title="Passed 3 of 4 pillars (Missed: ${escapeHtml(missed)})">⚠️ 3/4 (${escapeHtml(missed)})</span>`;
             } else {
                 all4Badge = `<span class="badge badge-pass-fail" title="Passed ${passedCount} of 4 factor hurdles">❌ ${passedCount}/4</span>`;
             }
@@ -539,16 +565,18 @@ document.addEventListener('DOMContentLoaded', () => {
             } else if (c.insider_mult < 1.0) {
                 insiderBadge = `<span class="badge badge-haircut">-30% (${c.insider_mult.toFixed(2)}x)</span>`;
             }
+            const safeTicker = escapeHtml(c.ticker);
+            const safeName = escapeHtml(c.name || c.ticker);
             const tag13d = (c.activist_13d && c.activist_13d.length > 0)
-                ? ` <span class="badge badge-boost" title="Schedule 13D Activist Filing (${c.activist_13d[0].filer || 'Activist'})">13D</span>`
+                ? ` <span class="badge badge-boost" title="Schedule 13D Activist Filing (${escapeHtml(c.activist_13d[0].filer || 'Activist')})">13D</span>`
                 : '';
 
             tr.innerHTML = `
                 <td style="text-align: center;">
-                    <input type="checkbox" class="candidate-select" data-ticker="${c.ticker}" ${isSelected ? 'checked' : ''}>
+                    <input type="checkbox" class="candidate-select" data-ticker="${safeTicker}" ${isSelected ? 'checked' : ''}>
                 </td>
-                <td><strong class="mono" style="color: #60a5fa;">${c.ticker}</strong>${tag13d}</td>
-                <td style="max-width: 160px; overflow: hidden; text-overflow: ellipsis;" title="${c.name || c.ticker}">${c.name || c.ticker}</td>
+                <td><strong class="mono" style="color: #60a5fa;">${safeTicker}</strong>${tag13d}</td>
+                <td style="max-width: 160px; overflow: hidden; text-overflow: ellipsis;" title="${safeName}">${safeName}</td>
                 <td style="text-align: right;" class="mono">$${c.spot.toFixed(2)}</td>
 
                 <!-- Pillar 1: Growth -->
@@ -568,19 +596,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 <!-- Pillar 4: Net Debt / EBITDA -->
                 <td style="text-align: right;" class="mono ${passDe ? 'cell-pillar-pass' : 'cell-pillar-fail'}" title="${passDe ? `Pillar 4 Pass: Net Debt/EBITDA ≤ ${sMaxDe}x (Median: ${medNd}x)` : `Pillar 4 Fail: Net Debt/EBITDA > ${sMaxDe}x or > ${medNd}x median`}">
-                    ${c.nd_ebitda !== undefined ? (c.nd_ebitda <= 0 ? '<span style=\"color:#34d399;\">NET CASH</span>' : `${c.nd_ebitda.toFixed(1)}x`) : `${c.de.toFixed(1)}%`}
+                    ${c.nd_ebitda !== undefined ? (c.nd_ebitda <= 0 ? '<span style="color:#34d399;">NET CASH</span>' : `${c.nd_ebitda.toFixed(1)}x`) : `${c.de.toFixed(1)}%`}
                 </td>
 
                 <!-- All 4 Pillars Gate -->
                 <td style="text-align: center;">${all4Badge}</td>
 
                 <td style="text-align: right; color: var(--text-muted);" class="mono">${c.raw_m.toFixed(2)}</td>
-                <td style="text-align: right;" class="mono" style="font-weight: 600; color: ${c.clean_m >= 2.0 ? '#38bdf8' : 'inherit'}">${c.clean_m.toFixed(2)}</td>
+                <td style="text-align: right; font-weight: 600; color: ${c.clean_m >= 2.0 ? '#38bdf8' : 'inherit'};" class="mono">${c.clean_m.toFixed(2)}</td>
                 <td style="text-align: center;">${insiderBadge}</td>
-                <td style="text-align: right;" class="mono" style="font-weight: 700; color: ${c.conviction_m >= 2.0 ? '#34d399' : 'inherit'}; font-size: 0.95rem;">${c.conviction_m.toFixed(2)}</td>
+                <td style="text-align: right; font-weight: 700; color: ${c.conviction_m >= 2.0 ? '#34d399' : 'inherit'}; font-size: 0.95rem;" class="mono">${c.conviction_m.toFixed(2)}</td>
                 <td style="text-align: center;">${badgeHtml}</td>
                 <td style="text-align: center;">
-                    <button class="btn-action btn-secondary btn-inspect" data-ticker="${c.ticker}" style="padding: 4px 8px; font-size: 0.75rem;">
+                    <button class="btn-action btn-secondary btn-inspect" data-ticker="${safeTicker}" style="padding: 4px 8px; font-size: 0.75rem;">
                         Inspect
                     </button>
                 </td>
@@ -828,12 +856,12 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderFidelityLots(data) {
         const sum = data.summary || {};
         state.portfolioSummary = sum;
-        const totalVal = sum.total_value || 222482.63;
-        const totalPortVal = sum.total_portfolio_value || totalVal;
-        const totalBasis = sum.total_basis || 54500.0;
-        const totalGain = sum.total_gain !== undefined ? sum.total_gain : 167982.63;
-        const gainPct = sum.total_gain_pct !== undefined ? sum.total_gain_pct : 308.22;
-        const taxSavings = sum.potential_tax_savings !== undefined ? sum.potential_tax_savings : 34500.0;
+        const totalVal = sum.total_value ?? 0.0;
+        const totalPortVal = sum.total_portfolio_value ?? totalVal;
+        const totalBasis = sum.total_basis ?? 0.0;
+        const totalGain = sum.total_gain ?? 0.0;
+        const gainPct = sum.total_gain_pct ?? 0.0;
+        const taxSavings = sum.potential_tax_savings ?? 0.0;
 
         if (sum.cash_balance !== undefined && sum.cash_balance > 0) {
             const cashInput = document.getElementById('order-avail-cash');
@@ -864,49 +892,53 @@ document.addEventListener('DOMContentLoaded', () => {
         state.lots.forEach(lot => {
             const tr = document.createElement('tr');
 
+            const safeAction = escapeHtml(lot.action);
             let actionBadge = '';
             if (lot.action.includes('STRONG HOLD') || lot.action.includes('COMPOUND')) {
-                actionBadge = `<span class="badge badge-strike">⭐ ${lot.action}</span>`;
-            } else if (lot.action.includes('HOLD FOR TAX DEFERRAL')) {
-                actionBadge = `<span class="badge badge-haircut">⏳ ${lot.action}</span>`;
+                actionBadge = `<span class="badge badge-strike">⭐ ${safeAction}</span>`;
+            } else if (lot.action.includes('HOLD FOR TAX DEFERRAL') || lot.action.includes('VERIFY')) {
+                actionBadge = `<span class="badge badge-haircut">⏳ ${safeAction}</span>`;
             } else if (lot.action.includes('DYNAMIC MOAT EXIT') || lot.action.includes('SELL')) {
-                actionBadge = `<span class="badge badge-trap">🚨 ${lot.action}</span>`;
+                actionBadge = `<span class="badge badge-trap">🚨 ${safeAction}</span>`;
             } else {
-                actionBadge = `<span class="badge badge-watchlist">${lot.action}</span>`;
+                actionBadge = `<span class="badge badge-watchlist">${safeAction}</span>`;
             }
 
-            const daysLeft = lot.days_to_ltcg !== undefined ? lot.days_to_ltcg : Math.max(0, 365 - lot.days_held);
+            const daysLeft = lot.days_to_ltcg !== undefined ? lot.days_to_ltcg : Math.max(0, 366 - (lot.days_held || 0));
             let taxBadge = '';
             if (lot.ltcg_status === 'TAX-EXEMPT') {
                 taxBadge = `<span class="badge badge-ltcg" title="Tax-Advantaged Account (IRA / Roth / 401k / 529): Zero capital-gains tax friction">🛡️ TAX-EXEMPT</span>`;
             } else if (lot.ltcg_status === 'LTCG') {
-                taxBadge = `<span class="badge badge-ltcg" title="LTCG Qualified: Max federal tax rate 23.8%">💎 LTCG (≥365d)</span>`;
+                taxBadge = `<span class="badge badge-ltcg" title="LTCG Qualified (IRC §1222(3): > 1 calendar year)">💎 LTCG (&gt;1y)</span>`;
+            } else if (lot.ltcg_status === 'UNKNOWN') {
+                taxBadge = `<span class="badge badge-haircut" title="Acquisition date absent from CSV — verify tax lots in Fidelity before selling">❓ VERIFY LOTS</span>`;
             } else {
-                taxBadge = `<span class="badge badge-stcg" title="STCG: Ordinary income tax rate up to 40.8%. Hold to day 366.">⏳ STCG (${daysLeft}d left)</span>`;
+                taxBadge = `<span class="badge badge-stcg" title="STCG: Ordinary income tax rate. Hold > 1 year for LTCG.">⏳ STCG (${escapeHtml(daysLeft)}d left)</span>`;
             }
 
             const accSub = (lot.account && lot.account !== 'Default')
-                ? `<div style="font-size: 0.68rem; color: var(--text-muted); margin-top: 2px;">${lot.account}</div>`
+                ? `<div style="font-size: 0.68rem; color: var(--text-muted); margin-top: 2px;">${escapeHtml(lot.account)}</div>`
                 : '';
+            const daysDisplay = lot.days_held === null || lot.days_held === undefined ? '—' : `${lot.days_held}d`;
 
             tr.innerHTML = `
                 <td>
-                    <strong class="mono" style="color: #60a5fa;">${lot.symbol}</strong>
+                    <strong class="mono" style="color: #60a5fa;">${escapeHtml(lot.symbol)}</strong>
                     ${accSub}
                 </td>
-                <td style="text-align: right;" class="mono">${lot.shares.toFixed(1)}</td>
-                <td style="text-align: right;" class="mono">$${lot.cost_basis.toFixed(2)}</td>
-                <td style="text-align: right;" class="mono">$${lot.live_price.toFixed(2)}</td>
-                <td style="text-align: right;" class="mono" style="font-weight: 600;">$${lot.live_value.toFixed(2)}</td>
-                <td style="text-align: right;" class="mono" style="color: ${lot.unrealized_gain >= 0 ? '#34d399' : '#f87171'}">
-                    ${lot.unrealized_gain >= 0 ? '+' : ''}$${lot.unrealized_gain.toFixed(2)} (${lot.unrealized_gain_pct.toFixed(1)}%)
+                <td style="text-align: right;" class="mono">${Number(lot.shares || 0).toFixed(1)}</td>
+                <td style="text-align: right;" class="mono">$${Number(lot.cost_basis || 0).toFixed(2)}</td>
+                <td style="text-align: right;" class="mono">$${Number(lot.live_price || 0).toFixed(2)}</td>
+                <td style="text-align: right; font-weight: 600;" class="mono">$${Number(lot.live_value || 0).toFixed(2)}</td>
+                <td style="text-align: right; color: ${lot.unrealized_gain >= 0 ? '#34d399' : '#f87171'};" class="mono">
+                    ${lot.unrealized_gain >= 0 ? '+' : ''}$${Number(lot.unrealized_gain || 0).toFixed(2)} (${Number(lot.unrealized_gain_pct || 0).toFixed(1)}%)
                 </td>
-                <td style="text-align: center;" class="mono">${lot.days_held}d</td>
+                <td style="text-align: center;" class="mono">${escapeHtml(daysDisplay)}</td>
                 <td style="text-align: center;">${taxBadge}</td>
                 <td style="text-align: center;">${actionBadge}</td>
-                <td style="font-size: 0.76rem; color: var(--text-secondary); max-width: 250px;">${lot.rationale}</td>
+                <td style="font-size: 0.76rem; color: var(--text-secondary); max-width: 250px;">${escapeHtml(lot.rationale)}</td>
                 <td style="text-align: center;">
-                    <a href="${lot.fidelity_deeplink}" target="_blank" class="btn-action btn-secondary" style="padding: 4px 8px; font-size: 0.74rem;">
+                    <a href="${safeHref(lot.fidelity_deeplink)}" target="_blank" rel="noopener noreferrer" class="btn-action btn-secondary" style="padding: 4px 8px; font-size: 0.74rem;">
                         Trade ↗
                     </a>
                 </td>
@@ -1086,7 +1118,7 @@ document.addEventListener('DOMContentLoaded', () => {
             });
         }
         if (buys.length === 0) {
-            buys = ['LLY', 'FTNT'];
+            buys = ['GOOGL', 'FTNT'];
         }
 
         // Collect lots to sell (lots with Action == SELL (MOC))
@@ -1146,30 +1178,32 @@ document.addEventListener('DOMContentLoaded', () => {
         orders.forEach(o => {
             const card = document.createElement('div');
             card.className = 'ticket-card';
-            const isBuy = o.action === 'BUY';
+            const isBuy = String(o.action || '').startsWith('BUY');
+            const unitLabel = o.is_options_spread ? 'Contracts' : 'Shares';
+            const safeOrderStr = escapeHtml(o.fidelity_order_string);
 
             card.innerHTML = `
                 <div class="ticket-header">
                     <div>
-                        <span class="badge ${isBuy ? 'badge-strike' : 'badge-trap'}">${o.action}</span>
-                        <strong class="mono" style="font-size: 1.05rem; margin-left: 8px; color: #f8fafc;">${o.symbol}</strong>
-                        <span style="font-size: 0.8rem; color: var(--text-secondary); margin-left: 6px;">(${o.shares} Shares @ ~\$${o.limit_price.toFixed(2)})</span>
+                        <span class="badge ${isBuy ? 'badge-strike' : 'badge-trap'}">${escapeHtml(o.action)}</span>
+                        <strong class="mono" style="font-size: 1.05rem; margin-left: 8px; color: #f8fafc;">${escapeHtml(o.symbol)}</strong>
+                        <span style="font-size: 0.8rem; color: var(--text-secondary); margin-left: 6px;">(${escapeHtml(o.shares)} ${unitLabel} @ ~$${Number(o.limit_price || 0).toFixed(2)})</span>
                     </div>
                     <span class="mono" style="font-size: 0.95rem; font-weight: 600; color: ${isBuy ? '#38bdf8' : '#f87171'};">
-                        ~\$${o.est_value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        ~$${Number(o.est_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </span>
                 </div>
 
                 <div class="ticket-string">
-                    <span>${o.fidelity_order_string}</span>
-                    <button class="btn-action btn-secondary btn-copy-single" data-ticket="${o.fidelity_order_string}" style="padding: 3px 8px; font-size: 0.74rem;">
+                    <span>${safeOrderStr}</span>
+                    <button class="btn-action btn-secondary btn-copy-single" data-ticket="${safeOrderStr}" style="padding: 3px 8px; font-size: 0.74rem;">
                         📋 Copy
                     </button>
                 </div>
 
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px;">
-                    <span style="font-size: 0.76rem; color: var(--text-muted);">${o.rationale}</span>
-                    <a href="${o.fidelity_deeplink}" target="_blank" class="btn-action btn-emerald" style="padding: 4px 10px; font-size: 0.78rem;">
+                    <span style="font-size: 0.76rem; color: var(--text-muted);">${escapeHtml(o.rationale)}</span>
+                    <a href="${safeHref(o.fidelity_deeplink)}" target="_blank" rel="noopener noreferrer" class="btn-action btn-emerald" style="padding: 4px 10px; font-size: 0.78rem;">
                         Execute on Fidelity ↗
                     </a>
                 </div>
@@ -1210,46 +1244,57 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         buys.forEach(b => {
-            const sym = b;
-            const spot = sym === 'LLY' ? 1208.25 : (sym === 'FTNT' ? 186.46 : (sym === 'NVDA' ? 214.13 : 140.0));
-            const baseShares = sym === 'LLY' ? 25 : (sym === 'FTNT' ? 120 : 100);
+            const sym = String(b || '').toUpperCase().trim();
+            if (!sym) return;
+            const cand = state.candidates.find(c => c.ticker === sym);
+            const spot = cand ? Number(cand.spot) : (sym === 'GOOGL' ? 275.0 : (sym === 'FTNT' ? 105.0 : (sym === 'NVDA' ? 155.0 : 140.0)));
+            const maxAllocDollars = (payload.total_portfolio_value || 100000) * ((payload.max_alloc_pct || 15.0) / 100.0);
+            const availForBuy = Math.max(0, (payload.available_cash || 0) / Math.max(1, buys.length));
+            const targetDollars = Math.min(maxAllocDollars, availForBuy);
+            const baseShares = Math.floor(targetDollars / Math.max(1, spot));
+            if (baseShares < 1) return;
 
             if (state.overlay8020Active) {
                 // 80% Core Stock
-                const eqShares = Math.max(1, Math.floor(baseShares * 0.80));
-                const eqVal = eqShares * spot;
-                orders.push({
-                    symbol: sym,
-                    action: "BUY",
-                    order_type: "MOC",
-                    shares: eqShares,
-                    limit_price: spot,
-                    est_value: eqVal,
-                    rationale: "80% Core Physical Stock (Tax-deferred compounder).",
-                    fidelity_order_string: `BUY ${sym} ${eqShares} SHARES MOC DAY`,
-                    fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${sym}`
-                });
+                const eqShares = Math.floor(baseShares * 0.80);
+                if (eqShares >= 1) {
+                    const eqVal = eqShares * spot;
+                    orders.push({
+                        symbol: sym,
+                        action: "BUY",
+                        order_type: "MOC",
+                        shares: eqShares,
+                        limit_price: spot,
+                        est_value: eqVal,
+                        rationale: "80% Core Physical Stock (Tax-deferred compounder).",
+                        fidelity_order_string: `BUY ${sym} ${eqShares} SHARES MOC DAY`,
+                        fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${encodeURIComponent(sym)}`
+                    });
+                }
 
-                // 20% Call Spread (95C / 110C)
-                const k95 = (spot * 0.95).toFixed(1);
-                const k110 = (spot * 1.10).toFixed(1);
-                const debit = (spot * 0.065).toFixed(2);
-                const contracts = Math.max(1, Math.floor((baseShares * 0.20 * spot) / (parseFloat(debit) * 100)));
-                const spreadVal = contracts * parseFloat(debit) * 100;
-                const spreadTicket = `BUY VERTICAL CALL SPREAD ${sym} x${contracts}: BUY ${k95} CALL / SELL ${k110} CALL EXP 1Y (NET DEBIT $${debit})`;
-
-                orders.push({
-                    symbol: sym,
-                    action: "BUY (CALL SPREAD)",
-                    order_type: "NET DEBIT",
-                    shares: contracts,
-                    limit_price: parseFloat(debit),
-                    est_value: spreadVal,
-                    rationale: `20% Asymmetric Options Overlay (95C/110C Bull Spread: Max ROC +133.6%).`,
-                    fidelity_order_string: spreadTicket,
-                    fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${sym}`,
-                    is_options_spread: true
-                });
+                // 20% Call Spread (95C / 110C) — never force contracts if budget < 1 contract
+                const step = spot >= 200 ? 5.0 : (spot >= 50 ? 2.5 : 1.0);
+                const k95 = Math.round((spot * 0.95) / step) * step;
+                const k110 = Math.max(k95 + step, Math.round((spot * 1.10) / step) * step);
+                const debit = Number((spot * 0.065).toFixed(2));
+                const contractCost = debit * 100;
+                const contracts = contractCost > 0 ? Math.floor((targetDollars * 0.20) / contractCost) : 0;
+                if (contracts >= 1) {
+                    const spreadVal = contracts * contractCost;
+                    const spreadTicket = `BUY VERTICAL CALL SPREAD ${sym} x${contracts}: BUY ${k95} CALL / SELL ${k110} CALL EXP 1Y (NET DEBIT $${debit.toFixed(2)})`;
+                    orders.push({
+                        symbol: sym,
+                        action: "BUY (CALL SPREAD)",
+                        order_type: "NET DEBIT",
+                        shares: contracts,
+                        limit_price: debit,
+                        est_value: spreadVal,
+                        rationale: `20% Asymmetric Options Overlay (95C/110C Bull Spread).`,
+                        fidelity_order_string: spreadTicket,
+                        fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${encodeURIComponent(sym)}`,
+                        is_options_spread: true
+                    });
+                }
             } else {
                 orders.push({
                     symbol: sym,
@@ -1260,14 +1305,23 @@ document.addEventListener('DOMContentLoaded', () => {
                     est_value: baseShares * spot,
                     rationale: "Munger Strike Zone compounder (Target 15% cap).",
                     fidelity_order_string: `BUY ${sym} ${baseShares} SHARES MOC DAY`,
-                    fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${sym}`
+                    fidelity_deeplink: `https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=${encodeURIComponent(sym)}`
                 });
             }
         });
 
         let csv = "Action,Symbol,Quantity,Order_Type,Time_In_Force,Limit_Price,Estimated_Value,Rationale\n";
         orders.forEach(o => {
-            csv += `${o.action},${o.symbol},${o.shares},${o.order_type},DAY,${o.limit_price},${o.est_value},"${o.rationale}"\n`;
+            csv += [
+                csvCell(o.action),
+                csvCell(o.symbol),
+                csvCell(o.shares),
+                csvCell(o.order_type),
+                csvCell("DAY"),
+                csvCell(Number(o.limit_price || 0).toFixed(2)),
+                csvCell(Number(o.est_value || 0).toFixed(2)),
+                csvCell(o.rationale)
+            ].join(",") + "\n";
         });
 
         renderGeneratedOrders(orders, csv);
@@ -1362,11 +1416,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 fidelity_deeplink: "https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=MSFT"
             },
             {
-                symbol: "LLY", spot: 1208.25, dte: 365, k95: 1147.8, k110: 1329.1,
-                net_debit: 78.50, max_loss: 7850.0, max_profit: 10280.0, max_roc_pct: 131.0,
-                breakeven: 1226.30, breakeven_pct: "+1.5%",
-                ticket: "BUY VERTICAL CALL SPREAD LLY x1: BUY 1147.8C / SELL 1329.1C EXP 1Y (NET DEBIT $78.50)",
-                fidelity_deeplink: "https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=LLY"
+                symbol: "GOOGL", spot: 278.00, dte: 365, k95: 265.0, k110: 305.0,
+                net_debit: 17.80, max_loss: 1780.0, max_profit: 2220.0, max_roc_pct: 124.7,
+                breakeven: 282.80, breakeven_pct: "+1.7%",
+                ticket: "BUY VERTICAL CALL SPREAD GOOGL x1: BUY 265C / SELL 305C EXP 1Y (NET DEBIT $17.80)",
+                fidelity_deeplink: "https://digital.fidelity.com/ftgw/digital/trade-equity/index?symbol=GOOGL"
             }
         ]);
     }
@@ -1379,23 +1433,23 @@ document.addEventListener('DOMContentLoaded', () => {
         spreads.forEach(s => {
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><strong class="mono" style="color: #60a5fa;">${s.symbol}</strong></td>
-                <td style="text-align: right;" class="mono">$${s.spot.toFixed(2)}</td>
-                <td style="text-align: center;" class="mono">${s.dte}d</td>
-                <td style="text-align: right;" class="mono">$${s.k95.toFixed(1)}</td>
-                <td style="text-align: right;" class="mono">$${s.k110.toFixed(1)}</td>
-                <td style="text-align: right;" class="mono" style="color: #38bdf8; font-weight: 600;">$${s.net_debit.toFixed(2)}</td>
-                <td style="text-align: right;" class="mono" style="color: #f87171;">$${s.max_loss.toLocaleString()}</td>
-                <td style="text-align: right;" class="mono" style="color: #34d399;">+$${s.max_profit.toLocaleString()}</td>
+                <td><strong class="mono" style="color: #60a5fa;">${escapeHtml(s.symbol)}</strong></td>
+                <td style="text-align: right;" class="mono">$${Number(s.spot || 0).toFixed(2)}</td>
+                <td style="text-align: center;" class="mono">${escapeHtml(s.dte)}d</td>
+                <td style="text-align: right;" class="mono">$${Number(s.k95 || 0).toFixed(1)}</td>
+                <td style="text-align: right;" class="mono">$${Number(s.k110 || 0).toFixed(1)}</td>
+                <td style="text-align: right; color: #38bdf8; font-weight: 600;" class="mono">$${Number(s.net_debit || 0).toFixed(2)}</td>
+                <td style="text-align: right; color: #f87171;" class="mono">$${Number(s.max_loss || 0).toLocaleString()}</td>
+                <td style="text-align: right; color: #34d399;" class="mono">+$${Number(s.max_profit || 0).toLocaleString()}</td>
                 <td style="text-align: center;">
-                    <span class="badge badge-strike" style="font-weight: 700;">+${s.max_roc_pct}%</span>
+                    <span class="badge badge-strike" style="font-weight: 700;">+${escapeHtml(s.max_roc_pct)}%</span>
                 </td>
-                <td style="text-align: center;" class="mono" style="color: #fbbf24;">${s.breakeven_pct}</td>
+                <td style="text-align: center; color: #fbbf24;" class="mono">${escapeHtml(s.breakeven_pct)}</td>
                 <td style="font-family: var(--font-mono); font-size: 0.74rem; color: #38bdf8;">
-                    ${s.ticket}
+                    ${escapeHtml(s.ticket)}
                 </td>
                 <td style="text-align: center;">
-                    <a href="${s.fidelity_deeplink}" target="_blank" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">
+                    <a href="${safeHref(s.fidelity_deeplink)}" target="_blank" rel="noopener noreferrer" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">
                         Trade ↗
                     </a>
                 </td>
@@ -1493,22 +1547,22 @@ document.addEventListener('DOMContentLoaded', () => {
             const ic = e.iron_condor || {};
             const ivrDisp = (e.ivr_1y !== null && e.ivr_1y !== undefined) ? `${Number(e.ivr_1y).toFixed(0)}%` : '--';
             const icHtml = ic.signal === 'ACTIVE_OPEN_CONDOR'
-                ? `<span class="badge badge-strike">OPEN +$${Number(ic.est_credit || 0).toFixed(2)} (${ic.put_spread} | ${ic.call_spread})</span>`
+                ? `<span class="badge badge-strike">OPEN +$${Number(ic.est_credit || 0).toFixed(2)} (${escapeHtml(ic.put_spread)} | ${escapeHtml(ic.call_spread)})</span>`
                 : `<span class="badge badge-watchlist">WAIT (IVR &lt; 50)</span>`;
             const jlBadge = jl.zero_upside_risk_valid
                 ? `<span class="badge badge-boost">0-UP-RISK OK</span>`
                 : `<span class="badge badge-watchlist">CHECK WIDTH</span>`;
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><strong class="mono" style="color: #60a5fa;">${e.ticker}</strong></td>
-                <td style="font-size: 0.78rem;">${e.role || ''}<br><span style="color: var(--text-muted);">${e.gating_tier || ''}</span></td>
+                <td><strong class="mono" style="color: #60a5fa;">${escapeHtml(e.ticker)}</strong></td>
+                <td style="font-size: 0.78rem;">${escapeHtml(e.role || '')}<br><span style="color: var(--text-muted);">${escapeHtml(e.gating_tier || '')}</span></td>
                 <td style="text-align: right;" class="mono">$${Number(e.spot || 0).toFixed(2)}</td>
-                <td style="text-align: center;" class="mono">${ivrDisp}</td>
+                <td style="text-align: center;" class="mono">${escapeHtml(ivrDisp)}</td>
                 <td class="mono" style="font-size: 0.78rem;">$${Number(csp.short_put || 0).toFixed(1)}P +$${Number(csp.est_credit || 0).toFixed(2)}<br><span style="color: #34d399;">${Number(csp.ann_yield_incl_tbill_pct || 0).toFixed(1)}% ann</span></td>
                 <td class="mono" style="font-size: 0.78rem;">${Number(jl.short_put || 0).toFixed(1)}P / ${Number(jl.short_call || 0).toFixed(1)}-${Number(jl.long_call || 0).toFixed(1)}C +$${Number(jl.est_credit || 0).toFixed(2)} ${jlBadge}</td>
                 <td>${icHtml}</td>
                 <td style="text-align: center;">
-                    <a href="${e.fidelity_deeplink || '#'}" target="_blank" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">Trade ↗</a>
+                    <a href="${safeHref(e.fidelity_deeplink)}" target="_blank" rel="noopener noreferrer" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">Trade ↗</a>
                 </td>
             `;
             tbody.appendChild(tr);
@@ -1588,24 +1642,24 @@ document.addEventListener('DOMContentLoaded', () => {
             const isCredit = c.net_type === 'CREDIT';
 
             tr.innerHTML = `
-                <td><strong class="mono" style="color: #60a5fa;">${c.symbol}</strong></td>
-                <td style="text-align: right;" class="mono">$${c.spot.toFixed(2)}</td>
-                <td style="text-align: center;" class="mono">${c.contracts} (${c.shares_protected} sh)</td>
-                <td style="text-align: center;" class="mono">${c.dte}d</td>
-                <td style="text-align: right;" class="mono">\$${c.put_strike.toFixed(1)} (\$${c.put_price.toFixed(2)})</td>
-                <td style="text-align: right;" class="mono">\$${c.call_strike.toFixed(1)} (\$${c.call_price.toFixed(2)})</td>
+                <td><strong class="mono" style="color: #60a5fa;">${escapeHtml(c.symbol)}</strong></td>
+                <td style="text-align: right;" class="mono">$${Number(c.spot || 0).toFixed(2)}</td>
+                <td style="text-align: center;" class="mono">${escapeHtml(c.contracts)} (${escapeHtml(c.shares_protected)} sh)</td>
+                <td style="text-align: center;" class="mono">${escapeHtml(c.dte)}d</td>
+                <td style="text-align: right;" class="mono">$${Number(c.put_strike || 0).toFixed(1)} ($${Number(c.put_price || 0).toFixed(2)})</td>
+                <td style="text-align: right;" class="mono">$${Number(c.call_strike || 0).toFixed(1)} ($${Number(c.call_price || 0).toFixed(2)})</td>
                 <td style="text-align: center;">
                     <span class="badge ${isCredit ? 'badge-strike' : 'badge-watchlist'}">
-                        ${isCredit ? 'CREDIT' : 'DEBIT'} \$${Math.abs(c.net_premium_per_share).toFixed(2)}
+                        ${isCredit ? 'CREDIT' : 'DEBIT'} $${Math.abs(Number(c.net_premium_per_share || 0)).toFixed(2)}
                     </span>
                 </td>
-                <td style="text-align: center;" class="mono" style="color: #34d399;">${c.downside_floor_pct}</td>
-                <td style="text-align: center;" class="mono" style="color: #60a5fa;">${c.upside_cap_pct}</td>
+                <td style="text-align: center; color: #34d399;" class="mono">${escapeHtml(c.downside_floor_pct)}</td>
+                <td style="text-align: center; color: #60a5fa;" class="mono">${escapeHtml(c.upside_cap_pct)}</td>
                 <td style="font-family: var(--font-mono); font-size: 0.75rem; color: #38bdf8;">
-                    ${c.collar_ticket}
+                    ${escapeHtml(c.collar_ticket)}
                 </td>
                 <td style="text-align: center;">
-                    <a href="${c.fidelity_deeplink}" target="_blank" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">
+                    <a href="${safeHref(c.fidelity_deeplink)}" target="_blank" rel="noopener noreferrer" class="btn-action btn-secondary" style="padding: 3px 8px; font-size: 0.74rem;">
                         Trade ↗
                     </a>
                 </td>

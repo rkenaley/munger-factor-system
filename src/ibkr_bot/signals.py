@@ -113,7 +113,7 @@ def fetch_live_market_regime(config: BotConfig) -> MarketRegime:
             if rv > 0.0:
                 rv21_pct = round(rv, 2)
 
-    # Critic #2 Fix #15: True intraday quote age using US/Eastern clock (fail-CLOSED on empty!)
+    # True intraday quote age using US/Eastern clock (fail-CLOSED on empty!)
     age_s = float("inf")
     if len(spy_nom) > 0:
         try:
@@ -121,16 +121,20 @@ def fetch_live_market_regime(config: BotConfig) -> MarketRegime:
             if intra is not None and not intra.empty:
                 last_ts = pd.Timestamp(intra.index[-1])
                 if last_ts.tzinfo is None:
-                    last_ts = last_ts.tz_localize(timezone.utc)
+                    # Yahoo Finance intraday timestamps are exchange-local (US/Eastern), never UTC!
+                    last_ts = last_ts.tz_localize(NY_TZ)
                 now_utc = datetime.now(timezone.utc)
                 age_s = max(0.0, (now_utc - last_ts.to_pydatetime().astimezone(timezone.utc)).total_seconds())
             else:
+                # Intraday unavailable -> fail-closed conservatively using 16:00 ET close of last daily bar
                 last_bar_d = spy_nom.index[-1].date()
                 ny_now = datetime.now(NY_TZ)
-                if last_bar_d >= ny_now.date():
-                    age_s = 0.0
+                close_et = datetime(last_bar_d.year, last_bar_d.month, last_bar_d.day, 16, 0, tzinfo=NY_TZ)
+                if ny_now >= close_et:
+                    age_s = max(0.0, (ny_now - close_et).total_seconds())
                 else:
-                    age_s = float((ny_now.date() - last_bar_d).days * 86400)
+                    # Intraday missing during active session -> do NOT fake 0.0s!
+                    age_s = float("inf")
         except Exception:
             age_s = float("inf")
 
@@ -187,40 +191,43 @@ def fetch_xsp_put_chain(
         if not valid_exps:
             continue
         valid_exps.sort(key=lambda x: x[0])
-        _, chosen_exp, chosen_dte = valid_exps[0]
-        try:
-            chain = tk.option_chain(chosen_exp)
-            puts = chain.puts.copy()
-        except Exception:
-            continue
-        if puts is None or puts.empty:
-            continue
+        for _, chosen_exp, chosen_dte in valid_exps:
+            try:
+                chain = tk.option_chain(chosen_exp)
+                puts = chain.puts.copy()
+            except Exception:
+                continue
+            if puts is None or puts.empty:
+                continue
 
-        puts = puts[
-            puts["strike"].apply(lambda k: is_clean_option_strike(_safe_float(k, -1.0)))
-            & (puts["bid"].fillna(0.0) > 0.0)
-            & (puts["ask"].fillna(0.0) > 0.0)
-            & (puts["ask"].fillna(0.0) >= puts["bid"].fillna(0.0))
-        ].copy()
-        if "contractSize" in puts.columns:
-            puts = puts[puts["contractSize"].astype(str).str.upper().isin({"REGULAR", "100", ""})]
-        if puts.empty:
-            continue
+            puts = puts[
+                puts["strike"].apply(lambda k: is_clean_option_strike(_safe_float(k, -1.0)))
+                & (puts["bid"].fillna(0.0) > 0.0)
+                & (puts["ask"].fillna(0.0) > 0.0)
+                & (puts["ask"].fillna(0.0) >= puts["bid"].fillna(0.0))
+            ].copy()
+            if "contractSize" in puts.columns:
+                puts = puts[puts["contractSize"].astype(str).str.upper().isin({"REGULAR", "100", ""})]
+            if puts.empty:
+                continue
 
-        # Sanity-bounded ATM IV extraction (prevents single corrupted Yahoo IV from spoofing VRP!)
-        spot = regime.xsp_spot if (not is_proxy and regime.xsp_spot > 0.0) else regime.spy_spot
-        if spot > 0.0 and "impliedVolatility" in puts.columns:
-            puts["_dist"] = (puts["strike"] - spot).abs()
-            atm_rows = puts.sort_values("_dist").head(2)
-            atm_iv = _safe_float(atm_rows["impliedVolatility"].mean(), 0.0) * 100.0
-            if regime.vix > 0.0 and (0.60 * regime.vix <= atm_iv <= 1.50 * regime.vix):
-                regime.xsp_atm_iv30_pct = round(atm_iv, 2)
+            # Pre-filter strictly liquid strikes; do not fall back to illiquid puts
+            oi_col = puts["openInterest"].fillna(0.0) if "openInterest" in puts.columns else pd.Series(0.0, index=puts.index)
+            ba_col = puts["ask"] - puts["bid"]
+            liquid = puts[(oi_col >= config.xsp.min_open_interest) & (ba_col <= config.xsp.max_leg_bid_ask_usd)].copy()
+            if liquid.empty:
+                continue
 
-        # Pre-filter liquid strikes before returning for strike selection
-        oi_col = puts["openInterest"].fillna(0.0) if "openInterest" in puts.columns else pd.Series(0.0, index=puts.index)
-        ba_col = puts["ask"] - puts["bid"]
-        liquid = puts[(oi_col >= config.xsp.min_open_interest) & (ba_col <= config.xsp.max_leg_bid_ask_usd)].copy()
-        return chosen_exp, chosen_dte, (liquid if not liquid.empty else puts), is_proxy
+            # Sanity-bounded ATM IV extraction ONLY from real non-proxy XSP chain (never proxy SPY!)
+            if not is_proxy and regime.xsp_spot > 0.0 and "impliedVolatility" in liquid.columns:
+                liquid["_dist"] = (liquid["strike"] - regime.xsp_spot).abs()
+                atm_rows = liquid.sort_values("_dist").head(2)
+                atm_iv = _safe_float(atm_rows["impliedVolatility"].mean(), 0.0) * 100.0
+                if regime.vix > 0.0 and (0.60 * regime.vix <= atm_iv <= 1.50 * regime.vix):
+                    regime.xsp_atm_iv30_pct = round(atm_iv, 2)
+                liquid = liquid.drop(columns=["_dist"])
+
+            return chosen_exp, chosen_dte, liquid, is_proxy
 
     return None, None, None, False
 
@@ -300,7 +307,10 @@ def generate_spread_exit_intents(
 
         trigger = "50%_TP" if hit_tp else ("21_DTE_EXIT" if hit_dte else "2X_STOP_LOSS")
         width = max(0.50, sp.short_strike - sp.long_strike)
-        max_debit = round(max(0.05, min(width - 0.05, nat_debit)), 2)
+        # Non-urgent 50% TP starts near mid (working toward natural); urgent 2X Stop-Loss starts at natural debit
+        init_debit = (mid_debit + 0.25 * max(0.0, nat_debit - mid_debit)) if trigger == "50%_TP" else nat_debit
+        max_debit = round(max(0.05, min(width - 0.05, init_debit)), 2)
+        step_cap = round(min(width - 0.05, nat_debit + (0.25 if trigger == "2X_STOP_LOSS" else 0.05)), 2)
         legs = [
             OptionLegSpec(
                 symbol=sp.symbol,
@@ -332,7 +342,7 @@ def generate_spread_exit_intents(
                 quantity=sp.contracts,
                 limit_price=max_debit,
                 estimated_mid_price=round(mid_debit, 2),
-                max_step_limit_price=round(width - 0.05, 2),
+                max_step_limit_price=step_cap,
                 rationale=f"Risk-reducing XSP exit ({trigger}): DTE={dte}, est PnL=${pnl_ps:+.2f}/sh.",
                 trade_date=trade_date,
                 is_risk_reducing=True,
@@ -640,6 +650,45 @@ def generate_cash_sweep_intent(
     )
 
 
+def generate_cash_sweep_sell_intent(
+    config: BotConfig,
+    tranche: TrancheConfig,
+    snapshot: AccountSnapshot,
+    regime: MarketRegime,
+    trade_date: date,
+    required_cash_usd: float,
+    reason: str = "Raise cash from T-Bill sweep ETF to fund urgent order",
+) -> Optional[OrderIntent]:
+    """Liquidate just enough SGOV/USFR to cover an urgent cash need (e.g., XSP stop-loss debit)."""
+    sweep_sym = tranche.cash_sweep_etf.upper()
+    held_qty = int(math.floor(snapshot.positions.get(sweep_sym, 0.0)))
+    sweep_px = float(regime.prices.get(sweep_sym, 0.0))
+    if held_qty < 1 or sweep_px <= 0.0 or required_cash_usd <= 0.0:
+        return None
+    shortfall = max(0.0, required_cash_usd - max(0.0, snapshot.effective_cash_usd - tranche.min_cash_buffer_usd))
+    if shortfall <= 1.0:
+        return None
+    lmt_px = round(sweep_px * 0.998, 2)
+    qty = min(held_qty, int(math.ceil((shortfall + 10.0) / max(0.01, lmt_px))))
+    if qty < 1:
+        return None
+    return OrderIntent(
+        account_id=tranche.account_id,
+        account_type=tranche.account_type,
+        intent_type=IntentType.CASH_SWEEP_SELL,
+        asset_class=AssetClass.EQUITY,
+        symbol=sweep_sym,
+        action="SELL",
+        quantity=qty,
+        limit_price=lmt_px,
+        estimated_mid_price=round(sweep_px, 2),
+        max_step_limit_price=round(sweep_px * 0.995, 2),
+        rationale=f"{reason}: sell {qty} {sweep_sym} to raise ~${qty * lmt_px:,.0f}.",
+        trade_date=trade_date,
+        is_risk_reducing=True,
+    )
+
+
 def generate_xsp_overlay_intent(
     config: BotConfig,
     tranche: TrancheConfig,
@@ -741,9 +790,11 @@ def generate_xsp_overlay_intent(
             f"exceeds 2.5% NAV cap (${avail_trade:,.0f}) on {tranche.account_type.value} NAV ${snapshot.nav_usd:,.0f}."
         )
 
-    # Hard stepping floor: adaptive stepping can NEVER reduce credit below min_net_credit OR breach 2.5% NAV cap!
-    cap_floor_credit = max(cfg.min_net_credit, width - (avail_trade / (100.0 * qty)))
-    cap_floor_credit = round(min(limit_credit, max(cap_floor_credit, cfg.min_net_credit)), 2)
+    # Hard stepping floor: adaptive stepping can NEVER reduce credit below min_net_credit OR breach per-trade/total NAV caps!
+    budget_cap = min(avail_trade, avail_total)
+    raw_floor = max(cfg.min_net_credit, width - (budget_cap / (100.0 * qty)))
+    cap_floor_credit = min(limit_credit, math.ceil(raw_floor * 100.0) / 100.0)
+    cap_floor_credit = round(max(cap_floor_credit, cfg.min_net_credit), 2)
 
     legs = [
         OptionLegSpec(
@@ -773,8 +824,8 @@ def generate_xsp_overlay_intent(
             is_european=True,
         ),
     ]
-    # Critic #2 Fix #4: Strictly deterministic spread_id (ZERO random UUID, preserves .50 strikes!)
-    spread_id = f"XSP-{exp_str}-{k_short:.2f}P-{k_long:.2f}P-{trade_date.isoformat()}"
+    # Strictly account-scoped & deterministic spread_id (prevents dual-tranche Taxable/Roth PK collisions!)
+    spread_id = f"XSP-{tranche.account_id}-{exp_str}-{k_short:.2f}P-{k_long:.2f}P-{trade_date.isoformat()}"
     intent = OrderIntent(
         account_id=tranche.account_id,
         account_type=tranche.account_type,
@@ -829,7 +880,7 @@ def build_advisory_munger_digest(
                     out.append({
                         "symbol": su,
                         "status": meta.get("category", meta.get("status", "WATCHLIST")),
-                        "note": str(meta.get("thesis", meta.get("note", "")))[:120],
+                        "note": str(meta.get("moat_description", meta.get("theme", meta.get("thesis", meta.get("note", "")))))[:120],
                         "execution_policy": "ADVISORY_ONLY_NO_AUTO_CHURN",
                     })
         elif isinstance(items, list):
@@ -842,7 +893,7 @@ def build_advisory_munger_digest(
                 out.append({
                     "symbol": su,
                     "status": rec.get("category", rec.get("status", "WATCHLIST")),
-                    "note": str(rec.get("thesis", rec.get("note", "")))[:120],
+                    "note": str(rec.get("moat_description", rec.get("theme", rec.get("thesis", rec.get("note", "")))))[:120],
                     "execution_policy": "ADVISORY_ONLY_NO_AUTO_CHURN",
                 })
         return out[:max_rows]

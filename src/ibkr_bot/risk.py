@@ -27,13 +27,34 @@ class COIConfigError(RuntimeError):
     """Raised when COI exclusion configuration is missing, disabled, or invalid."""
 
 
+# Same-index substantially identical ETF groups for IRS §1091 cross-broker wash-sale protection.
+# Deliberately excludes distinct-index TLH partner pairs (ITOT/SCHB, SCHG/VUG).
+SUBSTANTIALLY_IDENTICAL_GROUPS: List[Set[str]] = [
+    {"VOO", "SPY", "IVV", "SPLG"},
+    {"QQQ", "QQQM"},
+    {"VTI", "VTSAX"},
+    {"EFA", "IEFA"},
+    {"SGOV", "BIL", "VBIL"},
+]
+
+
+def equivalent_wash_sale_symbols(symbol: str) -> Set[str]:
+    sym = symbol.upper().strip()
+    out = {sym}
+    for grp in SUBSTANTIALLY_IDENTICAL_GROUPS:
+        if sym in grp:
+            out |= grp
+    return out
+
+
 def load_coi_blocked_tickers(
     coi_path: Path, block_medtech_review: bool = True
 ) -> Tuple[Set[str], Set[str]]:
     """
-    Critic #2 Fix #10: Strictly FAIL-CLOSED COI loader.
+    Strictly FAIL-CLOSED COI loader.
     Raises COIConfigError if `coi_exclusions.json` is missing, unreadable, disabled,
     or contains zero excluded tickers so COI exclusions can NEVER silently drop to 0.
+    Also enforces `excluded_themes` against `sp900_universe.json` if present.
     """
     if not coi_path.exists():
         raise COIConfigError(f"FAIL-CLOSED COI ERROR: Missing required COI file at {coi_path}")
@@ -47,6 +68,20 @@ def load_coi_blocked_tickers(
         raise COIConfigError(f"FAIL-CLOSED COI ERROR: COI policy is disabled in {coi_path}.")
 
     excluded = {str(t).strip().upper() for t in data.get("excluded_tickers", []) if str(t).strip()}
+    excluded_themes = {str(th).strip().lower() for th in data.get("excluded_themes", []) if str(th).strip()}
+    if excluded_themes:
+        sp900_file = coi_path.parent / "sp900_universe.json"
+        if sp900_file.exists():
+            try:
+                with open(sp900_file, "r", encoding="utf-8") as f:
+                    univ = json.load(f)
+                if isinstance(univ, dict):
+                    for tk, meta in univ.items():
+                        if isinstance(meta, dict) and str(meta.get("theme", "")).strip().lower() in excluded_themes:
+                            excluded.add(str(tk).strip().upper())
+            except Exception:
+                pass
+
     if not excluded:
         raise COIConfigError(f"FAIL-CLOSED COI ERROR: excluded_tickers is empty in {coi_path}.")
 
@@ -123,7 +158,7 @@ class RiskFirewall:
     def __init__(self, config: BotConfig, ledger: StateLedger) -> None:
         self.config = config
         self.ledger = ledger
-        coi_file = config.resolve_path(config.risk.coi_exclusions_path)
+        coi_file = config.resolve_coi_path()
         self.coi_blocked, self.medtech_tickers = load_coi_blocked_tickers(
             coi_file, block_medtech_review=config.risk.block_medtech_review
         )
@@ -289,76 +324,115 @@ class RiskFirewall:
             or (intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD)
         )
         if is_acquisition and not verified_risk_reducing:
-            wash = self.ledger.get_active_wash_sale_block(sym, intent.trade_date)
-            if wash is not None:
-                reasons.append(
-                    f"IRS WASH-SALE BLOCK (Forward 30d, Rev. Rul. 2008-5): Cannot acquire '{sym}' in "
-                    f"{intent.account_type.value} until after {wash['expires_date']} "
-                    f"(loss realized in {wash['loss_account_id']} on {wash['loss_date']})."
-                )
-            # Critic #2 Fix #25: Block/warn buying symbols already held at Fidelity in IBKR
-            if intent.asset_class == AssetClass.EQUITY and sym in self.fidelity_shadow:
-                reasons.append(
-                    f"FIDELITY SEGREGATION GUARD: Refusing to buy '{sym}' in IBKR because it is held "
-                    f"at Fidelity ({self.fidelity_shadow[sym]['accounts']}) — preserves zero cross-broker wash-sale overlap."
-                )
+            eq_syms = equivalent_wash_sale_symbols(sym)
+            for eq_s in sorted(eq_syms):
+                wash = self.ledger.get_active_wash_sale_block(eq_s, intent.trade_date)
+                if wash is not None:
+                    reasons.append(
+                        f"IRS WASH-SALE BLOCK (Forward 30d, Rev. Rul. 2008-5): Cannot acquire '{sym}' "
+                        f"(substantially identical to '{eq_s}') in {intent.account_type.value} until after "
+                        f"{wash['expires_date']} (loss realized in {wash['loss_account_id']} on {wash['loss_date']})."
+                    )
+                    break
+            # Block buying symbols (or same-index equivalents) already held at Fidelity
+            if intent.asset_class == AssetClass.EQUITY:
+                fid_overlap = [s for s in sorted(eq_syms) if s in self.fidelity_shadow]
+                if fid_overlap:
+                    ov = fid_overlap[0]
+                    reasons.append(
+                        f"FIDELITY SEGREGATION GUARD: Refusing to buy '{sym}' in IBKR because '{ov}' is held "
+                        f"at Fidelity ({self.fidelity_shadow[ov]['accounts']}) — preserves zero cross-broker wash-sale overlap."
+                    )
 
-        # Critic #2 Fix #8: BACKWARD 30-day check before ANY Taxable TLH_SELL!
+        # BACKWARD 30-day check & fail-closed loss/split/FIFO verification before ANY Taxable TLH_SELL!
         if intent.intent_type == IntentType.TLH_SELL:
-            prior_acq = self.ledger.get_recent_acquisition(
-                symbol=sym,
-                as_of=intent.trade_date,
-                window_days=30,
-                exclude_lot_id=intent.lot_id,
-            )
-            if prior_acq is not None:
+            if intent.lot_unrealized_pnl_usd is None or not math.isfinite(intent.lot_unrealized_pnl_usd) or intent.lot_unrealized_pnl_usd >= 0.0:
                 reasons.append(
-                    f"IRS WASH-SALE BLOCK (Backward 30d, IRC §1091 / Rev. Rul. 2008-5): "
-                    f"Cannot TLH-sell '{sym}' because account '{prior_acq['account_id']}' "
-                    f"({prior_acq['account_type']}) acquired '{sym}' on {prior_acq['acquired_at']} (within prior 30d)."
+                    f"TLH FAIL-CLOSED: TLH_SELL on '{sym}' requires verified negative unrealized PnL, "
+                    f"got {intent.lot_unrealized_pnl_usd}."
                 )
-            # Fidelity CSV presence & staleness check (fail-closed!)
+            for eq_s in sorted(equivalent_wash_sale_symbols(sym)):
+                prior_acq = self.ledger.get_recent_acquisition(
+                    symbol=eq_s,
+                    as_of=intent.trade_date,
+                    window_days=30,
+                    exclude_lot_id=intent.lot_id if eq_s == sym else None,
+                )
+                if prior_acq is not None:
+                    reasons.append(
+                        f"IRS WASH-SALE BLOCK (Backward 30d, IRC §1091 / Rev. Rul. 2008-5): "
+                        f"Cannot TLH-sell '{sym}' because account '{prior_acq['account_id']}' "
+                        f"({prior_acq['account_type']}) acquired '{eq_s}' on {prior_acq['acquired_at']} (within prior 30d)."
+                    )
+                    break
+            # Fidelity CSV presence, footer-date presence & staleness check (STRICTLY fail-closed!)
             if self.config.risk.require_fidelity_csv_for_tlh:
                 if not self.fidelity_csv_loaded:
                     reasons.append(
                         f"FIDELITY SHADOW FAIL-CLOSED: Missing {self.config.risk.fidelity_positions_csv}; "
                         f"cannot verify zero cross-broker DRIP wash-sale risk for TLH_SELL."
                     )
-                elif (
-                    self.fidelity_export_date is not None
-                    and (intent.trade_date - self.fidelity_export_date).days > self.config.risk.fidelity_csv_max_age_days
-                ):
+                elif self.fidelity_export_date is None:
+                    reasons.append(
+                        "FIDELITY SHADOW FAIL-CLOSED: Could not parse 'Date downloaded' timestamp from Fidelity CSV; "
+                        "refusing TLH_SELL until a fresh Fidelity export with timestamp is loaded."
+                    )
+                elif (intent.trade_date - self.fidelity_export_date).days > self.config.risk.fidelity_csv_max_age_days:
                     reasons.append(
                         f"FIDELITY SHADOW STALE: Positions CSV dated {self.fidelity_export_date} is "
                         f"{(intent.trade_date - self.fidelity_export_date).days}d old (> "
                         f"{self.config.risk.fidelity_csv_max_age_days}d cap); refresh before TLH_SELL."
                     )
-            if sym in self.fidelity_shadow:
+            fid_tlh_overlap = [s for s in sorted(equivalent_wash_sale_symbols(sym)) if s in self.fidelity_shadow]
+            if fid_tlh_overlap:
+                ov = fid_tlh_overlap[0]
                 reasons.append(
-                    f"FIDELITY DRIP WASH-SALE GUARD: '{sym}' is held at Fidelity "
-                    f"({self.fidelity_shadow[sym]['accounts']}); harvesting a loss in IBKR risks "
+                    f"FIDELITY DRIP WASH-SALE GUARD: '{ov}' (substantially identical to '{sym}') is held at Fidelity "
+                    f"({self.fidelity_shadow[ov]['accounts']}); harvesting a loss in IBKR risks "
                     f"a cross-broker wash sale if Fidelity DRIP reinvests within 30 days."
                 )
 
-            # Critic #2 Fix #9: IBKR FIFO-vs-Specific-ID TLH protection!
-            if not tranche.ibkr_tax_optimizer_spec_id_enabled and intent.lot_id:
-                sym_lots = [l for l in snapshot.lots if l.symbol == sym]
+            # Tax-lot reconciliation, split anomaly & IBKR FIFO-vs-Specific-ID protection (FAIL-CLOSED!)
+            sym_lots = [l for l in snapshot.lots if l.symbol == sym]
+            if not intent.lot_id:
+                reasons.append(f"TLH FAIL-CLOSED: TLH_SELL on '{sym}' is missing explicit lot_id.")
+            else:
                 target_lots = [l for l in sym_lots if l.lot_id == intent.lot_id]
-                if target_lots:
+                if not target_lots:
+                    reasons.append(f"TLH FAIL-CLOSED: Target lot_id '{intent.lot_id}' not found in open tax_lots.")
+                else:
                     t_lot = target_lots[0]
-                    spot_px = regime.prices.get(sym, intent.limit_price)
-                    older_appreciated = [
-                        l for l in sym_lots
-                        if l.lot_id != t_lot.lot_id
-                        and l.acquired_at <= t_lot.acquired_at
-                        and l.unrealized_pnl(spot_px) > 0.0
-                    ]
-                    if older_appreciated:
+                    tracked_qty = sum(l.quantity for l in sym_lots)
+                    broker_qty = float(snapshot.positions.get(sym, 0.0))
+                    if broker_qty > tracked_qty + 1e-4:
                         reasons.append(
-                            f"IBKR FIFO TAX TRAP: Older appreciated lot '{older_appreciated[0].lot_id}' "
-                            f"exists for '{sym}'. Enable IBKR Tax Optimizer (HighestCost/TaxLossHarvester) "
-                            f"and set ibkr_tax_optimizer_spec_id_enabled=True before partial-position TLH."
+                            f"TLH LOT-RECONCILIATION FAIL-CLOSED: Broker holds {broker_qty:g} shares of '{sym}' "
+                            f"but SQLite tracks only {tracked_qty:g} (untracked pre-existing/DRIP/split shares). "
+                            f"Reconcile tax_lots before TLH_SELL."
                         )
+                    broker_avg = float(snapshot.avg_cost.get(sym, 0.0))
+                    if broker_avg > 0.0 and tracked_qty > 0.0:
+                        sqlite_avg = sum(l.quantity * l.cost_basis_per_share for l in sym_lots) / tracked_qty
+                        if sqlite_avg > 0.0 and abs(broker_avg - sqlite_avg) / sqlite_avg > 0.35:
+                            reasons.append(
+                                f"TLH SPLIT/BASIS ANOMALY FAIL-CLOSED: IBKR avg_cost ${broker_avg:.2f} diverges "
+                                f">35% from SQLite basis ${sqlite_avg:.2f} on '{sym}' (possible ETF stock split). "
+                                f"Reconcile lots before TLH_SELL."
+                            )
+                    if not tranche.ibkr_tax_optimizer_spec_id_enabled:
+                        spot_px = regime.prices.get(sym, intent.limit_price)
+                        older_appreciated = [
+                            l for l in sym_lots
+                            if l.lot_id != t_lot.lot_id
+                            and l.acquired_at <= t_lot.acquired_at
+                            and l.unrealized_pnl(spot_px) > 0.0
+                        ]
+                        if older_appreciated:
+                            reasons.append(
+                                f"IBKR FIFO TAX TRAP: Older appreciated lot '{older_appreciated[0].lot_id}' "
+                                f"exists for '{sym}'. Enable IBKR Tax Optimizer (HighestCost/TaxLossHarvester) "
+                                f"and set ibkr_tax_optimizer_spec_id_enabled=True before partial-position TLH."
+                            )
 
         # ------------------------------------------------------------------
         # 7. Taxable LTCG Protection (Fail-CLOSED + Exact IRS Calendar-Year Rule!)
@@ -389,19 +463,24 @@ class RiskFirewall:
                         f"Order notional ${notional:.2f} < min ${self.config.risk.min_order_notional_usd:.2f}."
                     )
             if intent.action == "BUY":
-                # Critic #2 Fix #16: Enforce cash check on ALL equity buys including TLH_BUY!
-                # For TLH_BUY, allow spending up to effective cash (minus $100 floor) since TLH_SELL just settled proceeds.
-                buf = 100.0 if intent.intent_type == IntentType.TLH_BUY else tranche.min_cash_buffer_usd
-                avail_cash = max(0.0, snapshot.effective_cash_usd - buf)
-                if notional > avail_cash + 1.0:
+                # Fail-closed on non-finite cash or buying power!
+                if not math.isfinite(snapshot.effective_cash_usd) or not math.isfinite(snapshot.buying_power_usd):
                     reasons.append(
-                        f"Insufficient settled cash after ${buf:.0f} buffer: "
-                        f"need ${notional:.2f}, available ${avail_cash:.2f}."
+                        f"Invalid non-finite cash/buying_power ({snapshot.effective_cash_usd}/{snapshot.buying_power_usd})."
                     )
-                if notional > snapshot.buying_power_usd + 1.0:
-                    reasons.append(
-                        f"Insufficient buying power: need ${notional:.2f}, available ${snapshot.buying_power_usd:.2f}."
-                    )
+                else:
+                    # For TLH_BUY, respect min(100, min_cash_buffer_usd) only when deploying fresh sell proceeds
+                    buf = min(100.0, tranche.min_cash_buffer_usd) if intent.intent_type == IntentType.TLH_BUY else tranche.min_cash_buffer_usd
+                    avail_cash = max(0.0, snapshot.effective_cash_usd - buf)
+                    if notional > avail_cash + 1.0:
+                        reasons.append(
+                            f"Insufficient settled cash after ${buf:.0f} buffer: "
+                            f"need ${notional:.2f}, available ${avail_cash:.2f}."
+                        )
+                    if notional > snapshot.buying_power_usd + 1.0:
+                        reasons.append(
+                            f"Insufficient buying power: need ${notional:.2f}, available ${snapshot.buying_power_usd:.2f}."
+                        )
                 if (
                     intent.intent_type not in {IntentType.CASH_SWEEP_BUY, IntentType.TLH_BUY}
                     and len(snapshot.positions) > 0
@@ -443,7 +522,13 @@ class RiskFirewall:
                 reasons.append(f"Non-unit leg ratio {leg.ratio} on {leg.symbol} (must be 1:1 defined spread).")
             if not is_clean_option_strike(leg.strike):
                 reasons.append(f"Adjusted/non-standard strike {leg.strike} on {leg.symbol}.")
-            if not verified_risk_reducing and (leg.bid <= 0.0 or leg.ask <= 0.0 or leg.ask < leg.bid):
+            if not verified_risk_reducing and (
+                not math.isfinite(leg.bid)
+                or not math.isfinite(leg.ask)
+                or leg.bid <= 0.0
+                or leg.ask <= 0.0
+                or leg.ask < leg.bid
+            ):
                 reasons.append(f"Broken bid/ask ({leg.bid}/{leg.ask}) on {leg.symbol} {leg.strike}{leg.right}.")
 
             # Defense-in-depth: Earnings blackout on non-index tickers
@@ -550,9 +635,13 @@ class RiskFirewall:
             reasons.append(
                 f"Spread width ${width:.2f} outside allowed [${cfg.min_spread_width:.2f}, ${cfg.max_spread_width:.2f}]."
             )
-        if regime.xsp_spot > 0.0 and s_leg.strike >= regime.xsp_spot:
+        if not math.isfinite(regime.xsp_spot) or regime.xsp_spot <= 0.0:
+            reasons.append(f"Invalid or missing XSP spot price ({regime.xsp_spot}) — fail-closed.")
+        elif s_leg.strike >= regime.xsp_spot:
             reasons.append(f"ITM/ATM short put blocked: strike {s_leg.strike} >= XSP spot {regime.xsp_spot:.2f}.")
-        if s_leg.delta is not None and abs(s_leg.delta) > cfg.max_short_delta:
+        if s_leg.delta is None or not math.isfinite(s_leg.delta):
+            reasons.append("Missing or non-finite short put delta — fail-closed.")
+        elif abs(s_leg.delta) > cfg.max_short_delta:
             reasons.append(
                 f"Short put |delta| {abs(s_leg.delta):.2f} > max allowed {cfg.max_short_delta:.2f}."
             )
@@ -574,7 +663,7 @@ class RiskFirewall:
                 reasons.append(
                     f"Low OI ({leg.open_interest} < {cfg.min_open_interest}) on XSP {leg.strike}P."
                 )
-            if leg.spread_width_usd > cfg.max_leg_bid_ask_usd:
+            if not math.isfinite(leg.spread_width_usd) or leg.spread_width_usd > cfg.max_leg_bid_ask_usd:
                 reasons.append(
                     f"Wide bid-ask ${leg.spread_width_usd:.2f} > max ${cfg.max_leg_bid_ask_usd:.2f} "
                     f"on XSP {leg.strike}P."
@@ -615,15 +704,18 @@ class RiskFirewall:
                     f"ENTRY STAGGER GUARD: Last XSP entry was {days_since}d ago (< {cfg.min_entry_stagger_days}d)."
                 )
 
-        if exact_max_loss > snapshot.buying_power_usd:
+        if not math.isfinite(snapshot.buying_power_usd) or exact_max_loss > snapshot.buying_power_usd:
             reasons.append(
-                f"BUYING POWER SHORTFALL: Max loss ${exact_max_loss:.2f} > buying power ${snapshot.buying_power_usd:.2f}."
+                f"BUYING POWER SHORTFALL: Max loss ${exact_max_loss:.2f} > buying power ${snapshot.buying_power_usd}."
             )
 
-        sweep_val = snapshot.positions.get(tranche.cash_sweep_etf, 0.0) * regime.prices.get(tranche.cash_sweep_etf, 0.0)
-        eff_collat = snapshot.effective_cash_usd + sweep_val * (1.0 - cfg.collateral_haircut_pct) - tranche.min_cash_buffer_usd
-        if (cur_open_risk + exact_max_loss) > eff_collat:
+        sweep_sym = tranche.cash_sweep_etf.upper()
+        sweep_val = float(snapshot.positions.get(sweep_sym, 0.0)) * float(regime.prices.get(sweep_sym, 0.0))
+        # Cash Roth IRAs receive 0% margin loan value on equity ETFs (USFR/SGOV); Taxable Reg-T applies collateral_haircut_pct
+        etf_loan_mult = 0.0 if tranche.account_type == AccountType.ROTH_IRA else (1.0 - cfg.collateral_haircut_pct)
+        eff_collat = float(snapshot.effective_cash_usd) + sweep_val * etf_loan_mult - tranche.min_cash_buffer_usd
+        if not math.isfinite(eff_collat) or (cur_open_risk + exact_max_loss) > eff_collat:
             reasons.append(
                 f"COLLATERAL SHORTFALL: Need ${cur_open_risk + exact_max_loss:.2f}, "
-                f"effective T-Bill/cash collateral is ${eff_collat:.2f}."
+                f"effective cash/collateral is ${eff_collat:.2f}."
             )

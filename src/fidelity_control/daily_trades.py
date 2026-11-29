@@ -7,7 +7,7 @@ from .models import DailyTradeOrder, SecurityMetrics
 
 
 def _resolve_account_info(account_totals: Dict[str, Any], default_id: str, target_tax_type: str) -> Tuple[str, str, float]:
-    """Dynamically resolves account_id, account_name, and cash balance without hardcoded assumptions."""
+    """Dynamically resolves account_id, account_name, and cash balance strictly within matching tax bucket."""
     if default_id in account_totals:
         acc = account_totals[default_id]
         return default_id, acc.get("name", default_id), float(acc.get("cash", 0.0))
@@ -19,10 +19,7 @@ def _resolve_account_info(account_totals: Dict[str, Any], default_id: str, targe
     for acc_id, acc in account_totals.items():
         if target_tax_type.lower() in acc_id.lower() or target_tax_type.lower() in acc.get("name", "").lower():
             return acc_id, acc.get("name", acc_id), float(acc.get("cash", 0.0))
-    # Fallback to any account if available
-    if account_totals:
-        first_id, first_acc = next(iter(account_totals.items()))
-        return first_id, first_acc.get("name", first_id), float(first_acc.get("cash", 0.0))
+    # NEVER silently route Traditional/Roth orders into a Taxable account!
     return default_id, f"Fidelity {target_tax_type}", 0.0
 
 
@@ -32,7 +29,7 @@ def generate_daily_trade_orders(
     drift_data: Dict[str, Any]
 ) -> List[DailyTradeOrder]:
     """
-    Synthesizes current market prices, extremizing indicators, Munger gating,
+    Synthesizes current market prices, Munger gating,
     and account cash balances into concrete, actionable daily orders for Fidelity.
     """
     orders: List[DailyTradeOrder] = []
@@ -44,78 +41,84 @@ def generate_daily_trade_orders(
     # -------------------------------------------------------------
     taxable_id, taxable_name, taxable_cash = _resolve_account_info(acc_totals, 'taxable_brokerage', 'Taxable')
     
-    if taxable_cash >= 150000.0:
-        # Tranche 1: Core VTI Allocation
+    if taxable_cash >= 25000.0:
+        # Tranche 1: Core VTI Allocation (capped at available cash)
         vti_price = metrics_map['VTI'].current_price if 'VTI' in metrics_map else 275.0
-        vti_target_usd = 125000.0
-        vti_shares = int(vti_target_usd / vti_price)
-        vti_limit = round(vti_price * 0.998, 2) # staged just below market bid
-        
-        orders.append(DailyTradeOrder(
-            order_id=f"FID-TX-{order_counter:03d}",
-            account_id=taxable_id,
-            account_name=taxable_name,
-            ticker="VTI",
-            action="BUY",
-            order_type="LIMIT",
-            limit_price=vti_limit,
-            quantity=vti_shares,
-            est_principal_usd=round(vti_shares * vti_limit, 2),
-            target_tier="Core Global Beta",
-            urgency="TRANCHE_SCHEDULE",
-            rationale="Tranche 1 deployment: establish low-cost qualified-dividend core index foundation.",
-            fidelity_instructions=f"Buy {vti_shares} shares of VTI with Limit @ ${vti_limit:.2f} (Day order). Account: Taxable Brokerage."
-        ))
-        order_counter += 1
+        vti_target_usd = min(125000.0, taxable_cash * 0.50)
+        vti_shares = int(vti_target_usd / max(0.01, vti_price))
+        vti_limit = round(vti_price * 0.998, 2)
+        if vti_shares >= 1:
+            orders.append(DailyTradeOrder(
+                order_id=f"FID-TX-{order_counter:03d}",
+                account_id=taxable_id,
+                account_name=taxable_name,
+                ticker="VTI",
+                action="BUY",
+                order_type="LIMIT",
+                limit_price=vti_limit,
+                quantity=vti_shares,
+                est_principal_usd=round(vti_shares * vti_limit, 2),
+                target_tier="Core Global Beta",
+                urgency="TRANCHE_SCHEDULE",
+                rationale="Tranche 1 deployment: establish low-cost qualified-dividend core index foundation.",
+                fidelity_instructions=f"Buy {vti_shares} shares of VTI with Limit @ ${vti_limit:.2f} (Day order). Account: {taxable_name}."
+            ))
+            order_counter += 1
         
         # Tranche 1: Power Grid Infrastructure (GRID)
         grid_price = metrics_map['GRID'].current_price if 'GRID' in metrics_map else 95.0
-        grid_target_usd = 25000.0
-        grid_shares = int(grid_target_usd / grid_price)
+        grid_target_usd = min(25000.0, taxable_cash * 0.15)
+        grid_shares = int(grid_target_usd / max(0.01, grid_price))
         grid_limit = round(grid_price * 0.995, 2)
-        
-        orders.append(DailyTradeOrder(
-            order_id=f"FID-TX-{order_counter:03d}",
-            account_id="taxable_brokerage",
-            account_name="Fidelity Taxable Brokerage",
-            ticker="GRID",
-            action="BUY",
-            order_type="LIMIT",
-            limit_price=grid_limit,
-            quantity=grid_shares,
-            est_principal_usd=round(grid_shares * grid_limit, 2),
-            target_tier="Secular AI Infrastructure",
-            urgency="TRANCHE_SCHEDULE",
-            rationale="Tranche 1 deployment: pick-and-shovel electrification & data center power gear bottleneck.",
-            fidelity_instructions=f"Buy {grid_shares} shares of GRID with Limit @ ${grid_limit:.2f} (Day order). Account: Taxable Brokerage."
-        ))
-        order_counter += 1
+        if grid_shares >= 1:
+            orders.append(DailyTradeOrder(
+                order_id=f"FID-TX-{order_counter:03d}",
+                account_id=taxable_id,
+                account_name=taxable_name,
+                ticker="GRID",
+                action="BUY",
+                order_type="LIMIT",
+                limit_price=grid_limit,
+                quantity=grid_shares,
+                est_principal_usd=round(grid_shares * grid_limit, 2),
+                target_tier="Secular AI Infrastructure",
+                urgency="TRANCHE_SCHEDULE",
+                rationale="Tranche 1 deployment: pick-and-shovel electrification & data center power gear bottleneck.",
+                fidelity_instructions=f"Buy {grid_shares} shares of GRID with Limit @ ${grid_limit:.2f} (Day order). Account: {taxable_name}."
+            ))
+            order_counter += 1
 
     # -------------------------------------------------------------
-    # 2. Concentrated NVDA Management (Covered Call Collar / Staged Trim)
+    # 2. Concentrated NVDA Management (ONLY when user actually owns >= 100 NVDA shares!)
     # -------------------------------------------------------------
-    if 'NVDA' in metrics_map:
+    nvda_held_shares = sum(
+        float(acc.get("holdings", {}).get("NVDA", {}).get("shares", 0.0) or 0.0)
+        for acc in config.get("accounts", [])
+        if str(acc.get("tax_type", "")).lower() == "taxable" or acc.get("id") == taxable_id
+    )
+    if 'NVDA' in metrics_map and nvda_held_shares >= 100.0:
         nvda_m = metrics_map['NVDA']
         nvda_price = nvda_m.current_price
-        # If NVDA is extended or neutral, write a 30-45 day OTM covered call
-        call_strike = round(nvda_price * 1.15, 0)
-        # Sell 4 contracts (400 shares) = ~25% of position
-        orders.append(DailyTradeOrder(
-            order_id=f"FID-TX-{order_counter:03d}",
-            account_id=taxable_id,
-            account_name=taxable_name,
-            ticker="NVDA",
-            action="WRITE_COVERED_CALL",
-            order_type="LIMIT",
-            limit_price=3.50, # estimated premium for 15% OTM 45d
-            quantity=4, # 4 contracts = 400 shares
-            est_principal_usd=1400.0,
-            target_tier="Risk Management Collar",
-            urgency="IMMEDIATE",
-            rationale=f"Write 4x 30-45d Covered Calls @ ${call_strike:.0f} strike. Harvests premium while establishing tax-aware exit if assigned.",
-            fidelity_instructions=f"Sell to Open 4 contracts NVDA Calls @ Strike ${call_strike:.0f}, Expiration 30-45 days out. Account: {taxable_name}."
-        ))
-        order_counter += 1
+        max_contracts = int(nvda_held_shares // 100)
+        cc_contracts = min(4, max(1, max_contracts // 4))
+        if cc_contracts >= 1 and nvda_m.structural_regime in ("EXTENDED", "NEUTRAL"):
+            call_strike = round(nvda_price * 1.15, 0)
+            orders.append(DailyTradeOrder(
+                order_id=f"FID-TX-{order_counter:03d}",
+                account_id=taxable_id,
+                account_name=taxable_name,
+                ticker="NVDA",
+                action="WRITE_COVERED_CALL",
+                order_type="LIMIT",
+                limit_price=3.50,
+                quantity=cc_contracts,
+                est_principal_usd=round(cc_contracts * 350.0, 2),
+                target_tier="Risk Management Collar",
+                urgency="IMMEDIATE",
+                rationale=f"Write {cc_contracts}x 30-45d Covered Calls @ ${call_strike:.0f} strike (covered by {int(nvda_held_shares)} held shares).",
+                fidelity_instructions=f"Sell to Open {cc_contracts} contracts NVDA Calls @ Strike ${call_strike:.0f}, Expiration 30-45 days out. Account: {taxable_name}."
+            ))
+            order_counter += 1
 
     # -------------------------------------------------------------
     # 3. Roth IRA: High-Conviction Secular Growth & NVDA Hedge
@@ -194,7 +197,7 @@ def generate_daily_trade_orders(
     # -------------------------------------------------------------
     # 4. Traditional Retirement: Life Science Turnaround & Dividend Moats
     # -------------------------------------------------------------
-    retire_id, retire_name, retire_cash = _resolve_account_info(acc_totals, 'traditional_retirement', 'Retirement')
+    retire_id, retire_name, retire_cash = _resolve_account_info(acc_totals, 'traditional_retirement', 'Traditional')
     if retire_cash >= 500000.0:
         # ARE: Alexandria Real Estate (Generational Turnaround)
         are_m = metrics_map.get('ARE')

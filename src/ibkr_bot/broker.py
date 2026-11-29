@@ -260,6 +260,10 @@ class BrokerInterface(ABC):
         """Returns {spread_id: (mid_debit, natural_debit)} from live broker quotes, or None."""
         return None
 
+    def refresh_live_quotes(self, symbols: List[str], regime: MarketRegime) -> None:
+        """Optional hook to overlay live broker quotes onto MarketRegime before order sizing."""
+        return None
+
     @abstractmethod
     def submit_order(self, intent: OrderIntent, regime: MarketRegime) -> ExecutionResult:
         ...
@@ -447,16 +451,23 @@ class SimulatedBroker(BrokerInterface):
 class IBKRBroker(BrokerInterface):
     """
     Hardened production IBKR TWS / IB Gateway adapter powered by `ib_async`.
-    Implements ALL Critic #2 execution fixes (#1–#6, #11, #12, #14, #26, #27).
+    - Verifies `managedAccounts()` against Paper vs Live mode on connect()
+    - Never double-counts live `ib.positions()` callbacks
+    - Tracks baseline `TotalCashValue` per account so mid-cycle `accountSummary` pushes reset `_cycle_cash_delta`
+    - Never adds unsettled T+0 sell proceeds to `settled_cash_usd` (protects Roth IRA T+1 GFV)
+    - Deducts locked XSP spread margin from `buying_power_usd`
+    - Rejects IBKR `-1.0` no-bid sentinels in `get_live_spread_marks`
+    - Returns `UNKNOWN_LIVE` (blocking duplicate retries) when cancel is unconfirmed or post-submit error occurs
+    - Reconciles against `ib.openOrders()` / `ib.executions()` by `orderRef == idempotency_key` before transmitting
     """
 
     def __init__(self, config: BotConfig) -> None:
         self.config = config
         self._ib: Any = None
-        # Critic #2 Fix #14: Track in-cycle cash & share deltas because IBKR accountSummary
-        # throttles pushes by up to 3 minutes!
         self._cycle_cash_delta: Dict[str, float] = {}
-        self._cycle_pos_delta: Dict[str, Dict[str, float]] = {}
+        self._cycle_cash_outflow: Dict[str, float] = {}
+        self._cycle_bp_delta: Dict[str, float] = {}
+        self._baseline_summary_cash: Dict[str, float] = {}
 
     def connect(self) -> None:
         self.config.ibkr.validate_for_mode(self.config.mode)
@@ -468,8 +479,8 @@ class IBKRBroker(BrokerInterface):
         except ImportError as exc:
             raise RuntimeError("ib_async is required for IBKRBroker. Install via `uv pip install ib_async`.") from exc
 
-        self._ib = IB()
-        # Critic #2 Fix #1: Raise errors on failed requests instead of silent empty lists!
+        if self._ib is None:
+            self._ib = IB()
         self._ib.RaiseRequestErrors = True
         self._ib.connect(
             host=self.config.ibkr.host,
@@ -482,12 +493,110 @@ class IBKRBroker(BrokerInterface):
             raise ConnectionError(
                 f"Failed to connect to IB Gateway at {self.config.ibkr.host}:{self.config.ibkr.port}."
             )
+
+        # Verify actual broker-reported managedAccounts() against mode & configured tranches
+        managed = [str(a).strip() for a in (self._ib.managedAccounts() or []) if str(a).strip()]
+        if managed:
+            for tr in self.config.tranches:
+                if tr.account_id not in managed:
+                    self.disconnect()
+                    raise PermissionError(
+                        f"IBKR SESSION MISMATCH: Configured account '{tr.account_id}' not in "
+                        f"connected managedAccounts()={managed}."
+                    )
+                is_paper_acct = tr.account_id.upper().startswith(("DU", "DF"))
+                if self.config.mode == ExecutionMode.PAPER and not is_paper_acct:
+                    self.disconnect()
+                    raise PermissionError(f"PAPER mode connected to non-paper account '{tr.account_id}'.")
+                if self.config.mode == ExecutionMode.LIVE and is_paper_acct:
+                    self.disconnect()
+                    raise PermissionError(f"LIVE mode connected to paper account '{tr.account_id}'.")
+            if self.config.mode == ExecutionMode.PAPER and not all(a.upper().startswith(("DU", "DF")) for a in managed):
+                self.disconnect()
+                raise PermissionError(f"PAPER SAFETY BLOCK: Connected IBKR session reports live account(s): {managed}")
+
         self._cycle_cash_delta.clear()
-        self._cycle_pos_delta.clear()
+        self._cycle_cash_outflow.clear()
+        self._cycle_bp_delta.clear()
+        self._baseline_summary_cash.clear()
 
     def disconnect(self) -> None:
         if self._ib is not None and self._ib.isConnected():
             self._ib.disconnect()
+
+    def refresh_live_quotes(self, symbols: List[str], regime: MarketRegime) -> None:
+        """Overlay live IBKR equity/index quotes via reqTickers() in PAPER/LIVE modes."""
+        if self._ib is None or not self._ib.isConnected() or not symbols:
+            return
+        try:
+            from ib_async import Index, Stock
+        except ImportError:
+            return
+
+        contracts = []
+        sym_order = []
+        for raw_sym in dict.fromkeys(s.upper() for s in symbols if s):
+            if raw_sym in {"XSP", "SPX", "VIX", "VIX3M"}:
+                c = Index(raw_sym, "CBOE", "USD")
+            else:
+                c = Stock(raw_sym, "SMART", "USD")
+            contracts.append(c)
+            sym_order.append(raw_sym)
+
+        updated = 0
+        for sym, c in zip(sym_order, contracts):
+            try:
+                q = self._ib.qualifyContracts(c)
+                if not q or q[0] is None:
+                    continue
+                ticks = self._ib.reqTickers(q[0])
+                if not ticks:
+                    continue
+                t = ticks[0]
+                bid = _parse_ibkr_float(getattr(t, "bid", None))
+                ask = _parse_ibkr_float(getattr(t, "ask", None))
+                last = _parse_ibkr_float(getattr(t, "last", None))
+                close = _parse_ibkr_float(getattr(t, "close", None))
+                px = None
+                if bid is not None and ask is not None and bid > 0.0 and ask > 0.0 and ask >= bid:
+                    px = 0.5 * (bid + ask)
+                elif last is not None and last > 0.0:
+                    px = last
+                elif close is not None and close > 0.0:
+                    px = close
+                if px is not None and math.isfinite(px) and px > 0.0:
+                    regime.prices[sym] = round(px, 4)
+                    if sym == "SPY":
+                        regime.spy_spot = round(px, 2)
+                    elif sym == "XSP":
+                        regime.xsp_spot = round(px, 2)
+                    elif sym == "VIX":
+                        regime.vix = round(px, 2)
+                    elif sym == "VIX3M":
+                        regime.vix3m = round(px, 2)
+                    updated += 1
+            except Exception:
+                continue
+        if updated > 0:
+            regime.quote_age_seconds = 0.0
+
+    def has_broker_order_with_ref(self, order_ref: str) -> Optional[str]:
+        """Checks IBKR openOrders() and executions() for an existing live/filled orderRef."""
+        if self._ib is None or not self._ib.isConnected() or not order_ref:
+            return None
+        try:
+            for tr in self._ib.openTrades() or []:
+                if str(getattr(getattr(tr, "order", None), "orderRef", "")) == order_ref:
+                    return f"openTrade status={getattr(getattr(tr, 'orderStatus', None), 'status', 'UNKNOWN')}"
+        except Exception:
+            pass
+        try:
+            for f in self._ib.fills() or []:
+                if str(getattr(getattr(f, "execution", None), "orderRef", "")) == order_ref:
+                    return f"fill execId={getattr(getattr(f, 'execution', None), 'execId', '')}"
+        except Exception:
+            pass
+        return None
 
     def get_account_snapshot(
         self, tranche: TrancheConfig, regime: MarketRegime, ledger: StateLedger
@@ -503,23 +612,38 @@ class IBKRBroker(BrokerInterface):
                 if v is not None:
                     vals[item.tag] = v
 
-        # Critic #2 Fix #14: Fail-CLOSED if NetLiquidation is missing from IBKR accountSummary!
+        # Fail-CLOSED if NetLiquidation is missing from IBKR accountSummary!
         if "NetLiquidation" not in vals or vals["NetLiquidation"] <= 0.0:
             raise RuntimeError(
                 f"IBKR FAIL-CLOSED: Missing valid NetLiquidation for account '{acct}'. "
                 f"Verify account ID matches connected IB Gateway session."
             )
 
+        raw_cash = vals.get("TotalCashValue", 0.0)
+        # If IBKR pushed a fresh accountSummary update mid-cycle, reset our synthetic cash deltas
+        # so we NEVER double-count fills already reflected by IBKR!
+        if acct in self._baseline_summary_cash and abs(raw_cash - self._baseline_summary_cash[acct]) > 0.50:
+            self._cycle_cash_delta[acct] = 0.0
+            self._cycle_cash_outflow[acct] = 0.0
+            self._cycle_bp_delta[acct] = 0.0
+        self._baseline_summary_cash[acct] = raw_cash
+
         c_delta = self._cycle_cash_delta.get(acct, 0.0)
+        c_outflow = self._cycle_cash_outflow.get(acct, 0.0)  # always <= 0.0
+        bp_delta = self._cycle_bp_delta.get(acct, 0.0)
+
         nav = vals["NetLiquidation"]
-        cash = vals.get("TotalCashValue", 0.0) + c_delta
+        cash = raw_cash + c_delta
         settled = vals.get("SettledCash")
-        settled_adj = (settled + c_delta) if settled is not None else None
-        bp = max(0.0, vals.get("AvailableFunds", vals.get("BuyingPower", cash)) + c_delta)
+        # NEVER add unsettled T+0 sell proceeds into settled_cash_usd (only deduct outflows)!
+        settled_adj = (settled + c_outflow) if settled is not None else None
+        base_bp = vals.get("AvailableFunds", vals.get("BuyingPower", raw_cash))
+        bp = max(0.0, base_bp + bp_delta)
 
         positions: Dict[str, float] = {}
         avg_cost: Dict[str, float] = {}
         broker_opt_pos: List[Dict[str, Any]] = []
+        # NOTE: ib_async.positions() updates in real time via position() callbacks -> DO NOT add _cycle_pos_delta!
         for p in self._ib.positions(acct):
             if p.account != acct:
                 continue
@@ -539,14 +663,6 @@ class IBKRBroker(BrokerInterface):
                     "con_id": getattr(p.contract, "conId", None),
                 })
 
-        # Apply in-cycle share deltas so sequential orders never misread cached positions
-        for sym, dq in self._cycle_pos_delta.get(acct, {}).items():
-            new_q = positions.get(sym, 0.0) + dq
-            if new_q <= 1e-6:
-                positions.pop(sym, None)
-            else:
-                positions[sym] = new_q
-
         return AccountSnapshot(
             account_id=acct,
             account_type=tranche.account_type,
@@ -564,54 +680,67 @@ class IBKRBroker(BrokerInterface):
     def get_live_spread_marks(
         self, open_spreads: List[OpenSpreadPosition]
     ) -> Optional[Dict[str, Tuple[float, float]]]:
-        """Critic #2 Fix #3: Fetches real live IBKR bid/ask quotes for every open XSP spread."""
+        """Fetches real live IBKR bid/ask quotes for every open XSP spread, rejecting -1.0 no-bid sentinels."""
         if not open_spreads or self._ib is None or not self._ib.isConnected():
             return {}
         from ib_async import Option
 
         marks: Dict[str, Tuple[float, float]] = {}
         for sp in open_spreads:
-            exp_ib = sp.expiry.replace("-", "")
-            s_opt = Option(
-                symbol=sp.symbol,
-                lastTradeDateOrContractMonth=exp_ib,
-                strike=sp.short_strike,
-                right=sp.right,
-                exchange="SMART",
-                currency="USD",
-                multiplier="100",
-                tradingClass=sp.symbol,
-            )
-            l_opt = Option(
-                symbol=sp.symbol,
-                lastTradeDateOrContractMonth=exp_ib,
-                strike=sp.long_strike,
-                right=sp.right,
-                exchange="SMART",
-                currency="USD",
-                multiplier="100",
-                tradingClass=sp.symbol,
-            )
-            if sp.short_con_id:
-                s_opt.conId = sp.short_con_id
-            if sp.long_con_id:
-                l_opt.conId = sp.long_con_id
-            q = self._ib.qualifyContracts(s_opt, l_opt)
-            if not q or len(q) < 2 or q[0] is None or q[1] is None:
+            try:
+                exp_ib = sp.expiry.replace("-", "")
+                s_opt = Option(
+                    symbol=sp.symbol,
+                    lastTradeDateOrContractMonth=exp_ib,
+                    strike=sp.short_strike,
+                    right=sp.right,
+                    exchange="SMART",
+                    currency="USD",
+                    multiplier="100",
+                    tradingClass=sp.symbol,
+                )
+                l_opt = Option(
+                    symbol=sp.symbol,
+                    lastTradeDateOrContractMonth=exp_ib,
+                    strike=sp.long_strike,
+                    right=sp.right,
+                    exchange="SMART",
+                    currency="USD",
+                    multiplier="100",
+                    tradingClass=sp.symbol,
+                )
+                if sp.short_con_id:
+                    s_opt.conId = sp.short_con_id
+                if sp.long_con_id:
+                    l_opt.conId = sp.long_con_id
+                q = self._ib.qualifyContracts(s_opt, l_opt)
+                if not q or len(q) < 2 or q[0] is None or q[1] is None:
+                    continue
+                tickers = self._ib.reqTickers(q[0], q[1])
+                if not tickers or len(tickers) < 2:
+                    continue
+                st, lt = tickers[0], tickers[1]
+                s_bid, s_ask = _parse_ibkr_float(st.bid), _parse_ibkr_float(st.ask)
+                l_bid, l_ask = _parse_ibkr_float(lt.bid), _parse_ibkr_float(lt.ask)
+                # Reject None, IBKR -1.0 no-bid sentinels (bid < 0), non-positive asks, and crossed markets!
+                if (
+                    None in (s_bid, s_ask, l_bid, l_ask)
+                    or s_bid < 0.0
+                    or l_bid < 0.0
+                    or s_ask <= 0.0
+                    or l_ask <= 0.0
+                    or s_ask < s_bid
+                    or l_ask < l_bid
+                ):
+                    continue
+                width = max(0.05, float(sp.short_strike) - float(sp.long_strike))
+                s_mid = 0.5 * (s_bid + s_ask)
+                l_mid = 0.5 * (l_bid + l_ask)
+                mid_debit = max(0.01, min(width, s_mid - l_mid))
+                nat_debit = max(0.01, min(width, s_ask - l_bid))
+                marks[sp.spread_id] = (round(mid_debit, 2), round(nat_debit, 2))
+            except Exception:
                 continue
-            tickers = self._ib.reqTickers(q[0], q[1])
-            if not tickers or len(tickers) < 2:
-                continue
-            st, lt = tickers[0], tickers[1]
-            s_bid, s_ask = _parse_ibkr_float(st.bid), _parse_ibkr_float(st.ask)
-            l_bid, l_ask = _parse_ibkr_float(lt.bid), _parse_ibkr_float(lt.ask)
-            if None in (s_bid, s_ask, l_bid, l_ask) or s_ask <= 0 or l_ask <= 0:
-                continue
-            s_mid = 0.5 * (s_bid + s_ask)
-            l_mid = 0.5 * (l_bid + l_ask)
-            mid_debit = max(0.01, s_mid - l_mid)
-            nat_debit = max(0.01, s_ask - l_bid)
-            marks[sp.spread_id] = (round(mid_debit, 2), round(nat_debit, 2))
         return marks
 
     def submit_order(self, intent: OrderIntent, regime: MarketRegime) -> ExecutionResult:
@@ -714,7 +843,17 @@ class IBKRBroker(BrokerInterface):
     def _whatif_and_transmit(
         self, intent: OrderIntent, contract: Any, order: Any, raw_spec: Dict[str, Any]
     ) -> ExecutionResult:
-        # 1. Critic #2 Fix #1: Strict fail-closed whatIfOrder validation
+        # 0. Pre-submit broker-side duplicate check by orderRef == idempotency_key
+        existing_ref = self.has_broker_order_with_ref(intent.idempotency_key)
+        if existing_ref is not None:
+            return ExecutionResult(
+                idempotency_key=intent.idempotency_key,
+                status="SKIPPED_DUPLICATE",
+                message=f"IBKR broker-side duplicate guard matched existing orderRef ({existing_ref}).",
+                raw_order_spec=raw_spec,
+            )
+
+        # 1. Strict fail-closed whatIfOrder validation
         try:
             whatif = self._ib.whatIfOrder(contract, order)
         except Exception as exc:
@@ -735,74 +874,88 @@ class IBKRBroker(BrokerInterface):
                 raw_order_spec=raw_spec,
             )
 
-        # 2. Critic #2 Fix #12: Transmit LimitOrder with HARD-CAPPED adaptive stepping + AssertionError safety
+        # 2. Transmit LimitOrder with HARD-CAPPED adaptive stepping + fail-safe UNKNOWN_LIVE handling
         step_bound = compute_adaptive_step_bound(intent, self.config)
         raw_spec["adaptive_step_bound"] = step_bound
         trade = self._ib.placeOrder(contract, order)
-        step_wait = self.config.ibkr.max_order_wait_seconds / max(1, self.config.ibkr.adaptive_price_steps + 1)
+        is_stop_loss = str(intent.metadata.get("trigger", "")) == "2X_STOP_LOSS"
+        step_delta = (
+            max(self.config.ibkr.adaptive_step_dollars, 0.05)
+            if is_stop_loss
+            else self.config.ibkr.adaptive_step_dollars
+        )
+        n_steps = max(self.config.ibkr.adaptive_price_steps, 5) if is_stop_loss else self.config.ibkr.adaptive_price_steps
+        step_wait = self.config.ibkr.max_order_wait_seconds / max(1, n_steps + 1)
 
-        for step_idx in range(self.config.ibkr.adaptive_price_steps + 1):
-            deadline = time.time() + step_wait
-            while time.time() < deadline:
-                self._ib.sleep(0.5)
+        try:
+            for step_idx in range(n_steps + 1):
+                deadline = time.time() + step_wait
+                while time.time() < deadline:
+                    self._ib.sleep(0.5)
+                    if trade.isDone():
+                        break
                 if trade.isDone():
                     break
-            if trade.isDone():
-                break
-            if step_idx < self.config.ibkr.adaptive_price_steps:
-                delta = self.config.ibkr.adaptive_step_dollars
-                if intent.asset_class == AssetClass.EQUITY:
-                    proposed = round(order.lmtPrice + (delta if intent.action == "BUY" else -delta), 2)
-                    next_px = min(proposed, step_bound) if intent.action == "BUY" else max(proposed, step_bound)
-                else:
-                    # For BUY BAG: more aggressive = HIGHER (less negative for credit, more positive for debit)
-                    proposed = round(order.lmtPrice + delta, 2)
-                    next_px = min(proposed, step_bound)
-                    if intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD and next_px >= 0.0:
-                        next_px = order.lmtPrice  # NEVER cross 0.00 into a debit!
+                if step_idx < n_steps:
+                    if intent.asset_class == AssetClass.EQUITY:
+                        proposed = round(order.lmtPrice + (step_delta if intent.action == "BUY" else -step_delta), 2)
+                        next_px = min(proposed, step_bound) if intent.action == "BUY" else max(proposed, step_bound)
+                    else:
+                        proposed = round(order.lmtPrice + step_delta, 2)
+                        next_px = min(proposed, step_bound)
+                        if intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD and next_px >= 0.0:
+                            next_px = order.lmtPrice
 
-                if next_px != order.lmtPrice and not trade.isDone():
-                    order.lmtPrice = next_px
-                    try:
-                        self._ib.placeOrder(contract, order)
-                    except AssertionError:
-                        # Async fill arrived right before modify -> exit loop cleanly and read final fill!
-                        break
+                    if next_px != order.lmtPrice and not trade.isDone():
+                        order.lmtPrice = next_px
+                        try:
+                            self._ib.placeOrder(contract, order)
+                        except AssertionError:
+                            break
 
-        # 3. Critic #2 Fix #2: Confirmed cancel polling — NEVER drop partial or racing fills!
-        if not trade.isDone():
-            self._ib.cancelOrder(order)
-            cancel_deadline = time.time() + self.config.ibkr.cancel_confirm_timeout_seconds
-            while time.time() < cancel_deadline and not trade.isDone():
-                self._ib.sleep(0.25)
+            # 3. Confirmed cancel polling — NEVER coerce unconfirmed live orders to CANCELLED!
+            if not trade.isDone():
+                self._ib.cancelOrder(order)
+                cancel_deadline = time.time() + self.config.ibkr.cancel_confirm_timeout_seconds
+                while time.time() < cancel_deadline and not trade.isDone():
+                    self._ib.sleep(0.25)
+        except Exception as exc:
+            # Post-submit exception: attempt cancel, then fail-closed as UNKNOWN_LIVE so idempotency blocks duplicates!
+            try:
+                if not trade.isDone():
+                    self._ib.cancelOrder(order)
+            except Exception:
+                pass
+            filled_so_far = int(getattr(getattr(trade, "orderStatus", None), "filled", 0) or 0)
+            raw_px = _parse_ibkr_float(getattr(getattr(trade, "orderStatus", None), "avgFillPrice", 0.0)) or 0.0
+            avg_px_err = round(abs(raw_px), 4)
+            if filled_so_far > 0:
+                self._apply_cycle_fill_delta(intent, filled_so_far, avg_px_err, 0.0)
+            return ExecutionResult(
+                idempotency_key=intent.idempotency_key,
+                status="UNKNOWN_LIVE",
+                broker_order_id=str(getattr(getattr(trade, "order", None), "orderId", "")),
+                filled_qty=filled_so_far,
+                avg_fill_price=avg_px_err,
+                message=f"Post-placeOrder exception ({exc}); marked UNKNOWN_LIVE to prevent duplicate submission.",
+                raw_order_spec=raw_spec,
+            )
 
         filled = int(trade.orderStatus.filled or 0)
         raw_status = str(trade.orderStatus.status or "UNKNOWN").upper()
 
-        # Critic #2 Fix #26: Wait briefly for async commissionReport callbacks when filled > 0
+        # Wait briefly for async commissionReport callbacks on non-BAG execution fills
         if filled > 0:
             comm_deadline = time.time() + self.config.ibkr.commission_wait_seconds
             while time.time() < comm_deadline:
-                if trade.fills and all(getattr(f.commissionReport, "execId", "") for f in trade.fills):
+                leg_fills = [
+                    f for f in (trade.fills or [])
+                    if str(getattr(getattr(f, "contract", None), "secType", "")).upper() != "BAG"
+                ]
+                check_fills = leg_fills or list(trade.fills or [])
+                if check_fills and all(getattr(getattr(f, "commissionReport", None), "execId", "") for f in check_fills):
                     break
                 self._ib.sleep(0.2)
-
-        raw_avg_px = _parse_ibkr_float(trade.orderStatus.avgFillPrice) or 0.0
-        if intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD and filled > 0:
-            # Credit fill on BUY BAG MUST be negative! Never silently mask a debit with abs()!
-            if raw_avg_px >= 0.0:
-                return ExecutionResult(
-                    idempotency_key=intent.idempotency_key,
-                    status="ERROR",
-                    broker_order_id=str(trade.order.orderId),
-                    filled_qty=filled,
-                    avg_fill_price=raw_avg_px,
-                    message=f"CRITICAL SIGN ANOMALY: XSP OPEN filled with non-negative avgFillPrice={raw_avg_px}!",
-                    raw_order_spec=raw_spec,
-                )
-            avg_px = round(-raw_avg_px, 4)
-        else:
-            avg_px = round(abs(raw_avg_px), 4)
 
         comm = 0.0
         for f in trade.fills:
@@ -810,14 +963,36 @@ class IBKRBroker(BrokerInterface):
             if c is not None and 0.0 <= c < 1e6:
                 comm += c
 
+        raw_avg_px = _parse_ibkr_float(trade.orderStatus.avgFillPrice) or 0.0
+        if intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD and filled > 0:
+            if raw_avg_px >= 0.0:
+                # STILL record fill deltas & return SIGN_ANOMALY_FILLED so engine tracks the live open spread!
+                fallback_px = round(float(intent.limit_price), 4) if raw_avg_px == 0.0 else round(raw_avg_px, 4)
+                self._apply_cycle_fill_delta(intent, filled, fallback_px, comm)
+                return ExecutionResult(
+                    idempotency_key=intent.idempotency_key,
+                    status="SIGN_ANOMALY_FILLED",
+                    broker_order_id=str(trade.order.orderId),
+                    filled_qty=filled,
+                    avg_fill_price=fallback_px,
+                    commission_usd=round(comm, 2),
+                    message=f"CRITICAL SIGN ANOMALY: XSP OPEN filled with non-negative avgFillPrice={raw_avg_px}; spread tracked for safety!",
+                    raw_order_spec=raw_spec,
+                )
+            avg_px = round(-raw_avg_px, 4)
+        else:
+            avg_px = round(abs(raw_avg_px), 4)
+
         if filled >= intent.quantity and filled > 0:
             final_status = "FILLED"
         elif filled > 0:
             final_status = "PARTIALLY_FILLED"
+        elif trade.isDone() and raw_status in {"CANCELLED", "INACTIVE", "REJECTED"}:
+            final_status = raw_status
         else:
-            final_status = raw_status if raw_status in {"CANCELLED", "INACTIVE", "REJECTED"} else "CANCELLED"
+            # Cancel timed out or non-terminal status -> NEVER coerce to retryable CANCELLED!
+            final_status = "UNKNOWN_LIVE"
 
-        # Update in-cycle cash & position deltas so subsequent orders see real post-fill liquidity!
         if filled > 0:
             self._apply_cycle_fill_delta(intent, filled, avg_px, comm)
 
@@ -837,15 +1012,32 @@ class IBKRBroker(BrokerInterface):
 
     def _apply_cycle_fill_delta(self, intent: OrderIntent, filled: int, avg_px: float, comm: float) -> None:
         acct = intent.account_id
-        sym = intent.symbol.upper()
         if intent.asset_class == AssetClass.EQUITY:
             if intent.action == "BUY":
-                self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) - (filled * avg_px + comm)
-                self._cycle_pos_delta.setdefault(acct, {})[sym] = self._cycle_pos_delta.get(acct, {}).get(sym, 0.0) + filled
+                cost = filled * avg_px + comm
+                self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) - cost
+                self._cycle_cash_outflow[acct] = self._cycle_cash_outflow.get(acct, 0.0) - cost
+                self._cycle_bp_delta[acct] = self._cycle_bp_delta.get(acct, 0.0) - cost
             else:
-                self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) + (filled * avg_px - comm)
-                self._cycle_pos_delta.setdefault(acct, {})[sym] = self._cycle_pos_delta.get(acct, {}).get(sym, 0.0) - filled
+                proceeds = filled * avg_px - comm
+                self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) + proceeds
+                # Note: Do NOT add unsettled sell proceeds to _cycle_cash_outflow (keeps Roth settled_cash safe!)
+                self._cycle_bp_delta[acct] = self._cycle_bp_delta.get(acct, 0.0) + proceeds
         elif intent.intent_type == IntentType.XSP_OPEN_CREDIT_SPREAD:
-            self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) + (filled * avg_px * 100.0 - comm)
+            credit_net = filled * avg_px * 100.0 - comm
+            width = 10.0
+            if len(intent.legs) == 2:
+                s_legs = [l for l in intent.legs if l.action == "SELL"]
+                l_legs = [l for l in intent.legs if l.action == "BUY"]
+                if s_legs and l_legs:
+                    width = max(0.5, s_legs[0].strike - l_legs[0].strike)
+            locked_margin = max(0.0, (width - avg_px) * 100.0 * filled)
+            self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) + credit_net
+            # Deduct locked spread margin from buying power instead of inflating BP by credit!
+            self._cycle_bp_delta[acct] = self._cycle_bp_delta.get(acct, 0.0) - locked_margin - comm
+            self._cycle_cash_outflow[acct] = self._cycle_cash_outflow.get(acct, 0.0) - locked_margin - comm
         elif intent.intent_type == IntentType.XSP_CLOSE_CREDIT_SPREAD:
-            self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) - (filled * avg_px * 100.0 + comm)
+            debit_total = filled * avg_px * 100.0 + comm
+            self._cycle_cash_delta[acct] = self._cycle_cash_delta.get(acct, 0.0) - debit_total
+            self._cycle_cash_outflow[acct] = self._cycle_cash_outflow.get(acct, 0.0) - debit_total
+            self._cycle_bp_delta[acct] = self._cycle_bp_delta.get(acct, 0.0) - debit_total

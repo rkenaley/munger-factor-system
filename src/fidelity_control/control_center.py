@@ -100,21 +100,24 @@ def run_pipeline(config_path: str | Path | None = None, output_dir: str | Path |
                 'VTI': 278.0, 'LYTE': 36.50, 'IONQ': 16.50, 'NBIS': 22.0
             }.get(ticker, 100.0)
             
-            # Synthetic 252d daily series for technical calculations
+            # Deterministic synthetic 300d series anchored to current_price at final bar
             dates = pd.date_range(end=datetime.now(), periods=300, freq='B')
-            noise = np.random.normal(0, 0.015, len(dates))
-            prices = current_price * np.exp(np.cumsum(noise))
+            rng = np.random.default_rng(abs(hash(ticker)) % (2**32))
+            noise = rng.normal(0, 0.015, len(dates))
+            raw_prices = np.exp(np.cumsum(noise))
+            prices = current_price * (raw_prices / raw_prices[-1])
             daily_close = pd.Series(prices, index=dates)
             weekly_close = daily_close.resample('W').last()
             
         live_prices[ticker] = current_price
+        buffer_ratio = float(cfg['risk_limits'].get('munger_buy_buffer_ratio', 1.05))
         
         # Munger Gating
         munger_res = evaluate_munger_gating(
             current_price=current_price,
             weekly_history=weekly_close,
             daily_history=daily_close,
-            buffer_ratio=cfg['risk_limits'].get('munger_buy_buffer_ratio', 1.05)
+            buffer_ratio=buffer_ratio
         )
         
         # Structural Drawdown & 12-1 Residual Momentum (RSI/ExtIdx retired)
@@ -129,8 +132,11 @@ def run_pipeline(config_path: str | Path | None = None, output_dir: str | Path |
             dist_200w_pct=dist_200w,
         )
 
-        # Valuation DCF
-        fcf_share = (current_price / fund['pe']) * fund['fcf_margin'] * 1.5 if fund['pe'] < 500 else 0.0
+        # Valuation DCF (convert EPS -> Owner-Earnings FCF/share via realistic FCF/NI conversion, NOT EPS * FCF/Rev!)
+        pe_val = float(fund.get('pe', 0.0) or 0.0)
+        eps_share = (current_price / pe_val) if (0.0 < pe_val < 500.0) else 0.0
+        fcf_conv = max(0.65, min(1.15, 0.80 + float(fund.get('fcf_margin', 0.15) or 0.15)))
+        fcf_share = eps_share * fcf_conv
         dcf = calculate_owner_earnings_dcf(
             current_price=current_price,
             fcf_per_share=fcf_share,
@@ -196,12 +202,13 @@ def run_pipeline(config_path: str | Path | None = None, output_dir: str | Path |
     
     # 5. Generate Technical Alert Levels
     alerts: List[FidelityAlert] = []
+    alert_buffer = float(cfg['risk_limits'].get('munger_buy_buffer_ratio', 1.05))
     for ticker, m in metrics_map.items():
         # Munger Tier 1 (100w SMA - 50% Deployment) Alert
         alerts.append(FidelityAlert(
             ticker=ticker,
             alert_type="100W_SMA_TIER1_GATING",
-            trigger_level=round(m.sma100w * 1.05, 2),
+            trigger_level=round(m.sma100w * alert_buffer, 2),
             condition="price <= trigger_level",
             purpose="Munger Two-Tier Sweet Spot (50% Tranche Deployment)",
             active=m.gating_tier not in ("TIER1_BUY_50%", "TIER2_BUY_100%")
@@ -210,7 +217,7 @@ def run_pipeline(config_path: str | Path | None = None, output_dir: str | Path |
         alerts.append(FidelityAlert(
             ticker=ticker,
             alert_type="200W_SMA_GATING",
-            trigger_level=round(m.sma200w * 1.05, 2),
+            trigger_level=round(m.sma200w * alert_buffer, 2),
             condition="price <= trigger_level",
             purpose="Munger Secular Support Gating (Tier 2 Institutional Floor)",
             active=not m.munger_gating_open
